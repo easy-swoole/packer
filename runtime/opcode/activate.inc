@@ -1,3 +1,5 @@
+#include "main/packer_internal.h"
+
 /* Included in ZendAccelerator.c for the request setup shared with file-cache hits. */
 zend_op_array *packer_activate_script(zend_persistent_script *script)
 {

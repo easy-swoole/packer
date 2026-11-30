@@ -1,19 +1,15 @@
+#include "packer_internal.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 extern const char packer_bootstrap[];
-extern int packer_php_main(int argc, char **argv);
 
 #ifdef PACKER_RESOURCES
 extern const char packer_resources[], packer_resources_end[];
-extern void packer_set_resources(const char *, size_t);
 #endif
 
-#ifdef PACKER_PROTECTED
-extern void packer_install_protection(void);
-#endif
 
 int main(int argc, char **argv)
 {

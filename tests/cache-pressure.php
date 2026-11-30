@@ -1,5 +1,5 @@
 <?php
-// Run from tests/opcode.py --pressure, in a fresh process with the default 128 MiB cache.
+// Run from tests/test_opcode.py --pressure, in a fresh process with the default 128 MiB cache.
 $hot = __DIR__ . '/App/value.php';
 $cold = __DIR__ . '/App/cold.php';
 if ((include $hot) !== 20) {

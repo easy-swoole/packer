@@ -1,260 +1,25 @@
 #!/usr/bin/env python3
 import argparse
-import base64
 import json
 import os
-import re
-import shutil
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import unicodedata
 
 ROOT = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
-from precompile import compile_files
+from manifest import check_spelling, collect
+from payload import write_payload
 from targets import MAC_TARGET, TARGETS, check_native_host, container, host_target, runtime_dir
 
 
-def relative_path(value, field):
-    if not isinstance(value, str) or not value or "\0" in value:
-        raise ValueError(f"{field} expects a non-empty relative path")
-    path = PurePosixPath(value)
-    if path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"{field} path escapes project: {value}")
-    return path
-
-
-def check_spelling(root, path, field, names, optional=False):
-    parent = root
-    for part in path.parts:
-        if part == "..":
-            parent = parent / part
-            continue
-        if parent not in names:
-            try:
-                names[parent] = set(os.listdir(parent))
-            except PermissionError:
-                if field != "source":
-                    raise
-                # A CLI source can be reached through an ancestor with search permission only.
-                parent = parent / part
-                continue
-            except (NotADirectoryError, FileNotFoundError):
-                if optional:
-                    return
-                raise
-        if part not in names[parent]:
-            folded = unicodedata.normalize("NFC", part).casefold()
-            matches = sorted(n for n in names[parent] if unicodedata.normalize("NFC", n).casefold() == folded)
-            if matches:
-                raise ValueError(f"{field} path {path}: case mismatch for {part!r}; on disk: {', '.join(matches)}")
-            if optional:
-                return
-            raise ValueError(f"missing {field} path: {path}")
-        parent = parent / part
-        if field != "source" and parent.is_symlink():
-            # Include traversal enforces symlink policy. Never inspect an excluded symlink target.
-            break
-
-
-def contains_php_tag(path):
-    with path.open("rb") as stream:
-        tail = b""
-        while chunk := stream.read(65536):
-            data = tail + chunk
-            if re.search(rb"<\?(?:php(?=[^a-z0-9_])|=)", data, re.I):
-                return True
-            tail = data[-5:]
-        return tail.lower().endswith(b"<?php")
-
-
-ROOT_EXPRESSIONS = {"BUNDLE": "'app://bundle'", "BINARY_DIR": "dirname(PHP_BINARY)"}
-
-
-def collect(source):
-    if source.suffix.lower() != ".json":
-        return source.name, {source.name: source}, {""}, {}, {}
-
-    config = json.loads(source.read_text(encoding="utf-8"))
-    if not isinstance(config, dict) or set(config) - {"entry", "include", "exclude", "root_constants", "protect"}:
-        raise ValueError("expected entry, include and optional exclude, root_constants or protect")
-    roots = config.get("root_constants", {})
-    if not isinstance(roots, dict):
-        raise ValueError("root_constants must be an object")
-    for name, origin in roots.items():
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            raise ValueError(f"invalid root constant name: {name!r}")
-        if not isinstance(origin, str) or origin not in ROOT_EXPRESSIONS:
-            raise ValueError(f"root_constants.{name} must be BUNDLE or BINARY_DIR")
-    root = source.parent
-    names = {}
-    def manifest_path(value, field):
-        path = relative_path(value, field)
-        # visit() checks existence after applying exclusions, including optional inputs.
-        check_spelling(root, path, field, names, optional=field in ("include", "exclude"))
-        return path
-
-    entry = str(manifest_path(config.get("entry"), "entry"))
-    includes = config.get("include")
-    excludes = config.get("exclude", [])
-    if not isinstance(includes, list) or not isinstance(excludes, list):
-        raise ValueError("include and exclude must be arrays of relative paths")
-    excluded = {manifest_path(item, "exclude") for item in excludes}
-    files = {}
-    directories = {""}
-
-    def visit(path):
-        rel = path.relative_to(root)
-        if rel in excluded or any(parent in excluded for parent in rel.parents):
-            return
-        if path.is_symlink() or path.resolve() != path:
-            raise ValueError(f"symlink in included path: {rel}")
-        if path.is_dir():
-            directories.add(rel.as_posix() if rel.parts else "")
-            for child in sorted(path.iterdir()):
-                visit(child)
-        elif path.is_file():
-            files[rel.as_posix()] = path
-        else:
-            raise ValueError(f"missing or unsupported input: {rel}")
-
-    for item in includes:
-        visit(root / manifest_path(item, "include"))
-    if entry not in files:
-        raise ValueError(f"entry is missing from included files: {entry}")
-    rules = config.get("protect", {})
-    if not isinstance(rules, dict):
-        raise ValueError("protect must map included paths to PRIVATE or DECLARATIONS")
-    policies = {}
-    included = {PurePosixPath(name) for name in directories | files.keys()}
-    included.update(parent for path in list(included) for parent in path.parents)
-    for name, mode in rules.items():
-        path = manifest_path(name, "protect")
-        if path not in included or path in policies or mode not in ("PRIVATE", "DECLARATIONS"):
-            raise ValueError(f"invalid or unmatched protect rule: {name!r} ({mode!r})")
-        policies[path] = mode
-
-    protected = {}
-    for name, source_file in files.items():
-        path = PurePosixPath(name)
-        rule = next((p for p in (path, *path.parents) if p in policies), None)
-        if rule is None:
-            continue
-        # Explicit file rules support arbitrary suffixes. Only sniff extensionless scripts.
-        if path == rule or path.suffix.lower() in (".php", ".inc", ".phtml") or (
-            not path.suffix and contains_php_tag(source_file)
-        ):
-            protected[name] = policies[rule]
-    if policies and not protected:
-        raise ValueError("protect rules selected no files to protect")
-    return entry, files, directories, roots, protected
-
-
-def php_bytes(data):
-    encoded = base64.b64encode(data).decode("ascii")
-    return f"base64_decode('{encoded}')"
-
-
-def seal_files(files, protected, opcode_target, project):
-    inputs = [[name, str(files[name]), mode] for name, mode in sorted(protected.items())]
-    pinned_runtime = None
-    with tempfile.TemporaryDirectory(prefix="packer-images-") as tmp:
-        if opcode_target:
-            output = Path(tmp).resolve()
-            if opcode_target == MAC_TARGET:
-                pinned_runtime, digests = compile_files(inputs, opcode_target, output)
-            else:
-                cmd = container(opcode_target, ["python3", ROOT / "runtime/precompile.py", "/packer-output"],
-                                mounts=[project], opcode_output=output)
-                result = subprocess.run(cmd, input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
-                pinned_runtime, digests = json.loads(result.stdout)
-            if len(digests) != len(inputs):
-                raise ValueError("incomplete opcode compiler output")
-            for index, record in enumerate(inputs):
-                record.extend([str(output / f"{index}.bin"), digests[index]])
-        result = subprocess.run(["php", ROOT / "runtime/protection/seal.php"],
-                                input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
-        return json.loads(result.stdout), pinned_runtime
-
-
-def write_payload(output, entry, files, directories, roots, protected, opcode_target, project):
-    sealed = None
-    pinned_runtime = None
-    views = {}
-    if protected:
-        sealed, pinned_runtime = seal_files(files, protected, opcode_target, project)
-        views = {record["name"]: record.pop("view") for record in sealed["files"]}
-
-    # Keep the bootstrap separate from user code. require preserves PHP file semantics.
-    code = (ROOT / "runtime/bootstrap.php").read_text().removeprefix("<?php")
-    output.write(bytes(8))  # Replaced with the bootstrap length after its index is complete.
-    output.write(code.encode())
-    children = {"": set()}
-    for name in sorted(set(files) | directories):
-        path = PurePosixPath(name)
-        if name in directories:
-            children.setdefault(name, set())
-        while path.parts:
-            parent = path.parent
-            key = parent.as_posix() if parent.parts else ""
-            children.setdefault(key, set()).add(path.name)
-            path = parent
-    listing = {d: [".", "..", *sorted(names)] for d, names in children.items()}
-    output.write(f"Bundle::$directories = json_decode({php_bytes(json.dumps(listing).encode())}, true);\n".encode())
-    output.write(b"Bundle::$files = [\n")
-    stdout_stat = os.fstat(sys.stdout.fileno())
-    resources = []
-    size = 0
-    for name, path in sorted(files.items()):
-        info = path.stat()
-        if os.path.samestat(info, stdout_stat):
-            raise ValueError(f"stdout is an included file: {name}")
-        output.write(f"{php_bytes(name.encode())} => ".encode())
-        view = views.get(name)
-        if isinstance(view, int):
-            output.write(str(view).encode())
-        else:
-            data = base64.b64decode(view, validate=True) if view is not None else path
-            length = len(data) if isinstance(data, bytes) else info.st_size
-            output.write(f"[{size},{length}]".encode())
-            resources.append((data, length))
-            size += length
-        output.write(b",\n")
-    output.write(b"];\nstream_wrapper_register('app', Bundle::class);\n")
-    for name, origin in roots.items():
-        output.write(f"if (!define('{name}', {ROOT_EXPRESSIONS[origin]})) {{ exit(1); }}\n".encode())
-    output.write(b"array_shift($argv); $argc = count($argv);\n")
-    output.write(b"$_SERVER['argv'] = $argv; $_SERVER['argc'] = $argc;\n")
-    uri = php_bytes(("app://bundle/" + entry).encode())
-    output.write(f"$_SERVER['SCRIPT_FILENAME'] = {uri};\nrequire $_SERVER['SCRIPT_FILENAME'];\n".encode())
-    output.write(b"\0")
-    bootstrap_end = output.tell()
-    output.seek(0)
-    output.write((bootstrap_end - 8).to_bytes(8, "big"))
-    output.seek(bootstrap_end)
-    output.write(size.to_bytes(8, "big"))
-    for data, length in resources:
-        if isinstance(data, bytes):
-            output.write(data)
-        else:
-            start = output.tell()
-            with data.open("rb") as source:
-                shutil.copyfileobj(source, output)
-            if output.tell() - start != length:
-                raise ValueError(f"file size changed during packaging: {data}")
-    if sealed:
-        output.write(json.dumps(sealed, separators=(",", ":")).encode())
-    return pinned_runtime
-
-
 def pack(source, target, opcode=None):
-    entry, files, directories, roots, protected = collect(source)
+    manifest = collect(source)
     if opcode is None:
-        opcode = bool(protected)
-    if opcode and not protected:
+        opcode = bool(manifest.protected)
+    if opcode and not manifest.protected:
         raise ValueError("--opcode requires a manifest with protected PHP files")
     linker = ROOT / "runtime/link-payload"
     if target == MAC_TARGET:
@@ -266,8 +31,7 @@ def pack(source, target, opcode=None):
     if sys.stdout.isatty():
         raise ValueError("redirect stdout to the output executable")
     with tempfile.TemporaryFile() as payload:
-        runtime = write_payload(payload, entry, files, directories, roots, protected,
-                                target if opcode else None, source.parent)
+        runtime = write_payload(payload, manifest, target if opcode else None, source.parent)
         if runtime:
             cmd.append(runtime)  # Link the exact build selected by the target compiler.
         payload.seek(0)
@@ -277,33 +41,33 @@ def pack(source, target, opcode=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="将 PHP 脚本或项目打包成可执行文件，输出到标准输出。",
+        description="Package a PHP script or project into an executable written to stdout.",
         usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode | --no-opcode] source",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="编译配置：在工具目录执行 make init 生成 runtime.json。\n\n"
-               "示例\n  ./packer init\n  ./packer index.php > app\n"
+        epilog="Run make init in the tool directory to create runtime.json.\n\n"
+               "Examples\n  ./packer init\n  ./packer index.php > app\n"
                "  ./packer --target=linux/amd64 packer.json > app\n  chmod +x app && ./app",
     )
-    parser.add_argument("source", nargs="?", help="init 在当前目录创建 packer.json，也可直接指定 PHP 文件或打包清单")
+    parser.add_argument("source", nargs="?", help="PHP script, project manifest, or init to create packer.json")
     parser.add_argument("--opcode", action=argparse.BooleanOptionalAction, default=None,
-                        help="配置 protect 时默认预编译（PHP 8.4.28）；--no-opcode 使用源码加密")
-    parser.add_argument("--target", choices=TARGETS, help="默认使用本机平台，其他目标可用 make TARGET=平台/架构 构建")
+                        help="precompile protected files by default (PHP 8.4.28); use --no-opcode for source encryption")
+    parser.add_argument("--target", choices=TARGETS, help="defaults to the host platform; build other targets with make TARGET=OS/ARCH")
     try:
         args = parser.parse_args()
         if args.source is None:
             if args.target or args.opcode is not None:
-                parser.error("请指定要打包的 PHP 文件或清单")
+                parser.error("specify a PHP script or project manifest")
             parser.print_help()
         elif args.source == "init":
             if args.target or args.opcode is not None:
-                parser.error("目标和 opcode 选项仅用于打包")
+                parser.error("target and opcode options apply only when packaging")
             try:
                 with Path("packer.json").open("x", encoding="utf-8") as manifest:
                     json.dump({"entry": "index.php", "include": ["index.php"]}, manifest, indent=2)
                     manifest.write("\n")
             except FileExistsError:
-                sys.exit("packer: 当前目录已存在 packer.json，已保留原文件")
-            print("已创建 packer.json，请根据项目调整 entry 和 include。")
+                sys.exit("packer: packer.json already exists in the current directory")
+            print("Created packer.json. Set entry and include for your project.")
         else:
             source = Path(args.source)
             root = Path(source.anchor) if source.is_absolute() else Path.cwd()

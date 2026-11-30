@@ -23,11 +23,11 @@ try {
     }
     $context = "opcode queue record $index";
     $job = json_decode(file_get_contents("$queue/$index.json"), true, flags: JSON_THROW_ON_ERROR);
-    if (!is_array($job) || !array_is_list($job) || count($job) !== 3 ||
-        !is_string($job[0]) || !is_string($job[1]) || !is_int($job[2]) || $job[2] < 0) {
+    if (!is_array($job) || !is_string($job['name'] ?? null) || !is_string($job['path'] ?? null) ||
+        !is_int($job['number'] ?? null) || $job['number'] < 0) {
         throw new RuntimeException("invalid compilation record");
     }
-    [$name, $path, $number] = $job;
+    ['name' => $name, 'path' => $path, 'number' => $number] = $job;
     $context = $name;
     $source = file_get_contents($path);
     if ($source === false) {
@@ -57,7 +57,7 @@ try {
             break;
         }
     }
-    $digest = hash('sha256', $source) . "\n";
+    $digest = json_encode(['name' => $name, 'digest' => hash('sha256', $source)], JSON_THROW_ON_ERROR) . "\n";
     $next = (string) ((int) $index + 1);
     if (file_put_contents("$queue/digests", $digest, FILE_APPEND) !== strlen($digest) ||
         file_put_contents($cursor, $next) !== strlen($next)) {

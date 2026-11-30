@@ -1,3 +1,4 @@
+PACKER_RUNTIME_DIR := $(dir $(lastword $(MAKEFILE_LIST)))
 .PHONY: packer-objects packer-link
 packer-objects: $(PHP_GLOBAL_OBJS) $(PHP_BINARY_OBJS) $(PHP_CLI_OBJS)
 
@@ -5,12 +6,12 @@ ifeq ($(shell uname -s),Darwin)
 EXTRA_LDFLAGS_PROGRAM += $(PACKER_OBJECTS)
 # Prefer static archives for the non-system libraries in the sample configuration.
 ifneq ($(filter -lssl,$(EXTRA_LIBS)),)
-openssl_libdir := $(shell pkg-config --variable=libdir openssl)
+openssl_libdir := $(shell $(or $(PKG_CONFIG),pkg-config) --variable=libdir openssl)
 EXTRA_LIBS := $(patsubst -lssl,$(openssl_libdir)/libssl.a,$(EXTRA_LIBS))
 EXTRA_LIBS := $(patsubst -lcrypto,$(openssl_libdir)/libcrypto.a,$(EXTRA_LIBS))
 endif
 ifneq ($(filter -lpng16,$(EXTRA_LIBS)),)
-png_libdir := $(shell pkg-config --variable=libdir libpng)
+png_libdir := $(shell $(or $(PKG_CONFIG),pkg-config) --variable=libdir libpng)
 EXTRA_LIBS := $(patsubst -lpng16,$(png_libdir)/libpng16.a,$(EXTRA_LIBS))
 endif
 packer-link:
@@ -25,10 +26,10 @@ endif
 
 # Use the compiler and target flags recorded by PHP configure for every object.
 ifdef PACKER_WORK
-$(PACKER_WORK)/main.o: $(dir $(lastword $(filter %/link.mk,$(MAKEFILE_LIST))))main.c
+$(PACKER_WORK)/main.o: $(PACKER_RUNTIME_DIR)main.c $(PACKER_RUNTIME_DIR)packer_internal.h
 	$(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) $(PACKER_MAIN_FLAGS) -c $< -o $@
 $(PACKER_WORK)/%.o: $(PACKER_WORK)/%.c
-	$(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) -c $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) -I"$(PACKER_RUNTIME_DIR)" -c $< -o $@
 $(PACKER_WORK)/payload.o: $(PACKER_WORK)/payload.S
 	cd "$(PACKER_WORK)" && $(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) -c payload.S -o payload.o
 endif

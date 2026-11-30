@@ -1,3 +1,5 @@
+#include "main/packer_internal.h"
+
 /* Linked applications expose only the read-only public resource section here. */
 static const char *packer_resource_data;
 static size_t packer_resource_size;

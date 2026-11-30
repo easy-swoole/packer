@@ -1,3 +1,5 @@
+#include "main/packer_internal.h"
+
 /* Included in PHP 8.4.28's zend_file_cache.c to reuse its private relocation code.
  * The input is an authenticated image produced by the matching build of PHP. */
 zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *image, size_t length, void **verified)
@@ -42,7 +44,6 @@ zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *ima
     if (!zend_string_equals(uri, script->script.filename)) {
         goto invalid;
     }
-    extern zend_op_array *packer_activate_script(zend_persistent_script *);
     *verified = script;
     return packer_activate_script(script);
 

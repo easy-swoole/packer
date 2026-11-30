@@ -3,6 +3,10 @@ namespace PackerRuntime;
 
 final class Bundle
 {
+    private const ROOT = 'app://bundle';
+    private const PREFIX = self::ROOT . '/';
+    private const STREAM_OPEN_FOR_INCLUDE = 0x80; // php_streams.h
+
     public $context;
     public static array $files;
     public static array $directories;
@@ -14,14 +18,14 @@ final class Bundle
 
     private static function path(string $uri): ?string
     {
-        if ($uri === 'app://bundle') {
+        if ($uri === self::ROOT) {
             return '';
         }
-        if (!str_starts_with($uri, 'app://bundle/')) {
+        if (!str_starts_with($uri, self::PREFIX)) {
             return null;
         }
         $parts = [];
-        foreach (explode('/', substr($uri, 13)) as $part) {
+        foreach (explode('/', substr($uri, strlen(self::PREFIX))) as $part) {
             if (!isset(self::$directories[implode('/', $parts)])) {
                 return null;
             }
@@ -46,7 +50,7 @@ final class Bundle
         if ($path === null || !(isset(self::$files[$path]) || isset(self::$directories[$path]))) {
             return false;
         }
-        return $path === '' ? 'app://bundle' : 'app://bundle/' . $path;
+        return $path === '' ? self::ROOT : self::PREFIX . $path;
     }
 
     public function stream_open($uri, $mode, $options, &$openedPath): bool
@@ -59,7 +63,7 @@ final class Bundle
         $view = self::$files[$path];
         if (is_int($view)) {
             // Zend pre-opens require_once to identify the file. This stream never contains source.
-            if (!($options & 0x80)) { // STREAM_OPEN_FOR_INCLUDE in php_streams.h
+            if (!($options & self::STREAM_OPEN_FOR_INCLUDE)) {
                 return false;
             }
         } elseif (is_string($view)) {
@@ -68,7 +72,7 @@ final class Bundle
         } else {
             [$this->offset, $this->size] = $view;
         }
-        $openedPath = 'app://bundle/' . $path;
+        $openedPath = self::PREFIX . $path;
         return true;
     }
 

@@ -10,12 +10,12 @@ import tempfile
 from targets import ROOT, runtime_dir
 
 
-def compile_files(inputs, target, output_dir):
+def compile_files(inputs: list[dict[str, str]], target: str, output_dir: Path) -> dict:
     runtime = runtime_dir(target)
     compiler = runtime / "opcode-php"
     if not compiler.is_file():
         raise ValueError(f"missing matching opcode compiler; run make TARGET={target}")
-    digests = []
+    digests = {}
     with tempfile.TemporaryDirectory(prefix="packer-opcache-") as cache:
         cmd = [compiler, "-n", "-ddisplay_errors=stderr", "-dopcache.enable_cli=1",
                "-dopcache.file_cache_only=1", f"-dopcache.file_cache={cache}",
@@ -25,17 +25,19 @@ def compile_files(inputs, target, output_dir):
             batch = inputs[start:start + 128]
             with tempfile.TemporaryDirectory(prefix="packer-queue-", dir=cache) as tmp:
                 queue = Path(tmp)
-                for i, (name, path, _) in enumerate(batch):
-                    (queue / f"{i}.json").write_text(json.dumps([name, path, start + i]))
+                for i, record in enumerate(batch):
+                    job = {"name": record["name"], "path": record["path"], "number": start + i}
+                    (queue / f"{i}.json").write_text(json.dumps(job))
                 subprocess.run([*cmd, f"--repeat={len(batch)}", ROOT / "runtime/opcode/compile.php", queue],
                                stdout=subprocess.DEVNULL, check=True)
-                hashes = (queue / "digests").read_text().splitlines()
-                if len(hashes) != len(batch):
+                receipts = [json.loads(line) for line in (queue / "digests").read_text().splitlines()]
+                hashes = {receipt["name"]: receipt["digest"] for receipt in receipts}
+                if len(receipts) != len(batch) or hashes.keys() != {item["name"] for item in batch}:
                     raise ValueError("incomplete opcode compiler output")
                 for i in range(start, start + len(batch)):
                     shutil.move(str(queue / f"{i}.bin"), output_dir / f"{i}.bin")
-                digests.extend(hashes)
-    return str(runtime), digests
+                digests.update(hashes)
+    return {"runtime": str(runtime), "digests": digests}
 
 
 if __name__ == "__main__":

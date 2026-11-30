@@ -8,25 +8,12 @@ import subprocess
 import sys
 import tempfile
 
+from payload import read_section
 from targets import MAC_TARGET, ROOT, runtime_dir, verify_executable
 
 
 def c_string(s):
     return '"' + ''.join(f'\\{b:03o}' for b in s.encode()) + '"'
-
-
-def extract_section(source, dest):
-    header = source.read(8)
-    if len(header) != 8:
-        raise ValueError("incomplete payload header")
-    remaining = int.from_bytes(header, "big")
-    with dest.open("wb") as output:
-        while remaining:
-            chunk = source.read(min(remaining, 1024 * 1024))
-            if not chunk:
-                raise ValueError("incomplete payload section")
-            output.write(chunk)
-            remaining -= len(chunk)
 
 
 def protected_index(work, archive):
@@ -37,15 +24,11 @@ def protected_index(work, archive):
                     ", ".join(map(str, key)) + "};",
                     "static const struct protected_file protected_files[] = {"]
     with (work / "ciphertext").open("wb") as data:
-        for item in sorted(archive["files"], key=lambda f: f["name"]):
+        for item in sorted(archive["files"], key=lambda f: f["uri"]):
             raw = base64.b64decode(item["sealed"], validate=True)
-            length = len(raw) - 28
-            if not 0 <= length <= 0x7fffffff:
-                raise ValueError("unsupported protected file size")
-            uri = "app://bundle/" + item["name"]
-            format_id = "PACKER-OPCODE1" if archive.get("opcode") else "PACKER1"
-            aad = format_id + "/" + item["mode"] + "/" + uri
-            declarations.append(f"    {{{c_string(uri)}, {c_string(aad)}, {data.tell()}, {length}}},")
+            uri = c_string(item["uri"])
+            aad = c_string(item["aad"])
+            declarations.append(f"    {{{uri}, {aad}, {data.tell()}, {len(raw)}}},")
             data.write(raw)
     declarations.append("};")
     (work / "protected-index.inc").write_text("\n".join(declarations))
@@ -56,8 +39,8 @@ def link():
     runtime = Path(sys.argv[1]) if len(sys.argv) == 2 else runtime_dir(target)
     with tempfile.TemporaryDirectory(prefix="packer-", dir="/tmp") as tmp:
         work = Path(tmp)
-        extract_section(sys.stdin.buffer, work / "payload")
-        extract_section(sys.stdin.buffer, work / "resources")
+        read_section(sys.stdin.buffer, work / "payload")
+        read_section(sys.stdin.buffer, work / "resources")
         trailer = sys.stdin.buffer.read()
         symbols = [("packer_bootstrap", "payload"), ("packer_resources", "resources")]
         make = ["make", "-s", "-f", "Makefile", "-f", ROOT / "runtime/link.mk"]
@@ -102,7 +85,7 @@ def link():
         app = work / "app"
         subprocess.run([*make, f"SAPI_CLI_PATH={app}", "PACKER_OBJECTS=" + " ".join(map(str, objects)),
                         "packer-link"], cwd=runtime, stdout=sys.stderr, check=True)
-        verify_executable(app)
+        verify_executable(app, target)
         with app.open("rb") as binary:
             shutil.copyfileobj(binary, sys.stdout.buffer)
 

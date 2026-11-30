@@ -17,6 +17,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
+from patch_php import patch_php
 from targets import (LINUX_TARGETS, MAC_TARGET, TARGETS, RUNTIME_ABI, cache_dir, check_native_host,
                      container, prepare_toolchain, host_target, verify_executable)
 IGNORE = shutil.ignore_patterns(".git")
@@ -73,7 +74,8 @@ def fingerprint(php, extensions, flags, opcode):
         toolchain += [subprocess.check_output(cmd, text=True).strip() for cmd in
                       [shlex.split(os.getenv("CC") or "cc") + ["--version"], ["xcrun", "--show-sdk-path"]]]
     digest.update(json.dumps([RUNTIME_ABI, flags, env, toolchain]).encode())
-    for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc", ROOT / "runtime/resources.inc"]:
+    for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc", ROOT / "runtime/resources.inc",
+                 ROOT / "runtime/patch_php.py", ROOT / "runtime/packer_internal.h"]:
         digest.update(path.read_bytes())
     if opcode:
         for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk", ROOT / "runtime/opcode/file-cache.patch"]:
@@ -101,57 +103,12 @@ def fingerprint(php, extensions, flags, opcode):
     return digest.hexdigest()[:24]
 
 
-def prepare_opcode_sources(work):
-    main = work / "main/main.c"
-    source = main.read_text()
-    anchor = "\tphp_ini_register_extensions();"
-    if source.count(anchor) != 1:
-        raise ValueError("unsupported PHP module startup")
-    main.write_text(source.replace(anchor, "\textern zend_extension zend_extension_entry;\n"
-                                   "\tzend_register_extension(&zend_extension_entry, NULL);\n" + anchor))
-    accelerator = work / "ext/opcache/ZendAccelerator.c"
-    source = accelerator.read_text()
-    anchor = 'zend_string_starts_with_literal(filename, "phar://");'
-    if source.count(anchor) != 1:
-        raise ValueError("unsupported OPcache stream policy")
-    # Only the pack-time CLI enables filesystem caching for app:// scripts.
-    stream_check = '(file_cache_only && zend_string_starts_with_literal(filename, "app://bundle/")) ||'
-    accelerator.write_text(source.replace(anchor, stream_check + "\n\t       " + anchor)
-                           + (ROOT / "runtime/opcode/activate.inc").read_text())
-    subprocess.run(["patch", "-p1", "-i", ROOT / "runtime/opcode/file-cache.patch"], cwd=work, check=True)
-    with (work / "ext/opcache/zend_file_cache.c").open("a") as target:
-        target.write((ROOT / "runtime/opcode/restore.inc").read_text())
-
-
-def compile_runtime(work, php, extensions, flags, opcode):
+def compile_runtime(work, php, extensions, flags, opcode, target):
     shutil.copytree(php, work, dirs_exist_ok=True, ignore=IGNORE)
     for name, source in extensions.items():
         shutil.copytree(source, work / "ext" / name, ignore=IGNORE)
 
-    if opcode:
-        prepare_opcode_sources(work)
-
-    cli = work / "sapi/cli/php_cli.c"
-    code, count = re.subn(r"(?m)^int main\((int argc, char \*argv\[\])\)",
-                          r"int packer_php_main(\1)", cli.read_text())
-    if count != 1:
-        raise ValueError("unsupported php-src CLI entry signature")
-    anchor = "static const zend_function_entry additional_functions[] = {"
-    if code.count(anchor) != 1:
-        raise ValueError("unsupported php-src CLI functions table")
-    cli.write_text(code.replace(anchor, (ROOT / "runtime/resources.inc").read_text() + "\n" + anchor
-                                + '\n    ZEND_NS_NAMED_FE("PackerRuntime", resource_read, '
-                                'ZEND_FN(packer_resource_read), arginfo_packer_resource_read)'))
-
-    standard = work / "ext/standard/file.c"
-    source = standard.read_text()
-    realpath = re.search(r"(?ms)^PHP_FUNCTION\(realpath\)\s*\{.*?^}", source)
-    anchor = "\tif (VCWD_REALPATH(filename, resolved_path_buff))"
-    if not realpath or realpath[0].count(anchor) != 1:
-        raise ValueError("unsupported php-src realpath implementation")
-    hook = (ROOT / "runtime/realpath.inc").read_text()
-    patched = realpath[0].replace(anchor, hook + anchor)
-    standard.write_text(source[:realpath.start()] + patched + source[realpath.end():])
+    patch_php(work, opcode)
     if extensions or not (work / "configure").exists():
         subprocess.run(["./buildconf", "--force"], cwd=work, check=True)
     subprocess.run(["./configure", "--enable-option-checking=fatal", "--disable-all", "--enable-cli",
@@ -175,7 +132,7 @@ def compile_runtime(work, php, extensions, flags, opcode):
         subprocess.run([*make, "-s", f"SAPI_CLI_PATH={probe}/app",
                         f"PACKER_OBJECTS={probe}/main.o {probe}/probe.o", "packer-link"], cwd=work, check=True)
         if opcode:
-            (probe / "cli.c").write_text("extern int packer_php_main(int, char **);\n"
+            (probe / "cli.c").write_text('#include "packer_internal.h"\n'
                                          "int main(int argc, char **argv) { return packer_php_main(argc, argv); }\n")
             subprocess.run([*make, f"PACKER_WORK={probe}", probe / "cli.o"], cwd=work, check=True)
             subprocess.run([*make, "-s", f"SAPI_CLI_PATH={work}/opcode-php",
@@ -186,7 +143,7 @@ def compile_runtime(work, php, extensions, flags, opcode):
             result = subprocess.check_output([work / "opcode-php", "-n", "--repeat=2", repeat_probe], text=True)
             if result.splitlines().count("request OK") != 2:
                 raise ValueError("opcode compiler requires two isolated requests with --repeat=2")
-        verify_executable(probe / "app")
+        verify_executable(probe / "app", target)
         subprocess.run([probe / "app"], check=True)
 
 
@@ -208,7 +165,7 @@ def build(config, target, opcode):
             # configure embeds absolute paths. Keep this directory at its final location.
             if work.exists():
                 shutil.rmtree(work)
-            compile_runtime(work, php, extensions, flags, opcode)
+            compile_runtime(work, php, extensions, flags, opcode, target)
             (work / ".complete").write_text(RUNTIME_ABI + "\n")
         marker = directory / "runtime.ready.new"
         marker.write_text(work.name + "\n")
@@ -228,12 +185,11 @@ if __name__ == "__main__":
         config = args.config.resolve()
         if args.target == MAC_TARGET:
             check_native_host()
-            os.environ["PACKER_TARGET"] = MAC_TARGET
             build(config, MAC_TARGET, args.opcode)
         elif args.inside_builder:
             flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
-            os.environ.update(CFLAGS=flags, CXXFLAGS=flags,
-                              PKG_CONFIG="pkg-config --static")
+            os.environ.update(CFLAGS=flags, CXXFLAGS=flags)
+            os.environ.setdefault("PKG_CONFIG", "pkg-config --static")
             build(config, args.target, args.opcode)
         else:
             php, extensions, _ = settings(config)

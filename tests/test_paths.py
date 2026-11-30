@@ -2,18 +2,13 @@
 import json
 import os
 from pathlib import Path
-import runpy
 import tempfile
 import sys
-
-# The sibling integration test is named opcode.py, like Python's standard module.
-if sys.path[0] == str(Path(__file__).resolve().parent):
-    sys.path.pop(0)
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-packer = runpy.run_path(str(ROOT / "packer"))
-collect = packer["collect"]
+sys.path.insert(0, str(ROOT / "runtime"))
+from manifest import check_spelling, collect
 
 
 class ManifestPaths(unittest.TestCase):
@@ -30,7 +25,7 @@ class ManifestPaths(unittest.TestCase):
             config = {"entry": "App/Order.php", "include": ["App"], "exclude": ["optional"],
                       "protect": {"App": "PRIVATE", "App/custom.tpl": "DECLARATIONS"}}
             manifest.write_text(json.dumps(config))
-            protected = collect(manifest)[-1]
+            protected = collect(manifest).protected
             self.assertEqual(protected, {"App/Order.php": "PRIVATE", "App/console": "PRIVATE",
                                          "App/custom.tpl": "DECLARATIONS"})
             for field, value in [("entry", "App/order.php"), ("include", ["app"]),
@@ -56,10 +51,10 @@ class ManifestPaths(unittest.TestCase):
             transit.chmod(0o111)
             try:
                 root = Path(manifest.anchor)
-                packer["check_spelling"](root, manifest.relative_to(root), "source", {})
-                self.assertEqual(collect(manifest)[0], "Index.php")
+                check_spelling(root, manifest.relative_to(root), "source", {})
+                self.assertEqual(collect(manifest).entry, "Index.php")
                 with self.assertRaisesRegex(ValueError, "case mismatch"):
-                    packer["check_spelling"](root, manifest.with_name("PACKER.JSON").relative_to(root), "source", {})
+                    check_spelling(root, manifest.with_name("PACKER.JSON").relative_to(root), "source", {})
                 project.chmod(0o111)
                 with self.assertRaises(PermissionError):
                     collect(manifest)
@@ -77,7 +72,7 @@ class ManifestPaths(unittest.TestCase):
             manifest = project / "packer.json"
             config = {"entry": "Foo.php", "include": ["Foo.php", "foo.php"]}
             manifest.write_text(json.dumps(config))
-            self.assertEqual(set(collect(manifest)[1]), set(config["include"]))
+            self.assertEqual(set(collect(manifest).files), set(config["include"]))
             manifest.write_text(json.dumps({**config, "entry": "FOO.php"}))
             with self.assertRaisesRegex(ValueError, "Foo.php, foo.php"):
                 collect(manifest)

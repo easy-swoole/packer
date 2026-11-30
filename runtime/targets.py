@@ -5,6 +5,7 @@ import platform
 from pathlib import Path
 import re
 import subprocess
+from typing import Optional, Sequence, Union
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCKERFILE = ROOT / "runtime/Dockerfile"
@@ -19,16 +20,16 @@ CACHE = Path("/packer-cache")
 RUNTIME_ABI = "bundle-resources-3"
 
 
-def cache_dir(target):
+def cache_dir(target: str) -> Path:
     return ROOT / ".build/darwin-arm64" if target == MAC_TARGET else CACHE
 
 
-def check_native_host():
+def check_native_host() -> None:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         raise ValueError(f"{MAC_TARGET} requires an Apple Silicon macOS build host")
 
 
-def host_target():
+def host_target() -> str:
     system = platform.system().lower()
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
@@ -38,7 +39,7 @@ def host_target():
     return target
 
 
-def runtime_dir(target):
+def runtime_dir(target: str) -> Path:
     cache = cache_dir(target)
     try:
         name = (cache / "runtime.ready").read_text().strip()
@@ -50,7 +51,7 @@ def runtime_dir(target):
     return cache / name
 
 
-def image_name(target):
+def image_name(target: str) -> str:
     digest = hashlib.sha256(DOCKERFILE.read_bytes()).hexdigest()[:16]
     arch = target.split("/")[1]
     # Retain the existing amd64 image name for previously built runtimes.
@@ -58,7 +59,7 @@ def image_name(target):
     return "php-packer-toolchain:" + tag
 
 
-def prepare_toolchain(target):
+def prepare_toolchain(target: str) -> None:
     image = image_name(target)
     if subprocess.run(["docker", "image", "inspect", image], stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL).returncode == 0:
@@ -68,7 +69,8 @@ def prepare_toolchain(target):
                        stdin=recipe, check=True)
 
 
-def container(target, args, mounts=(), writing=False, opcode_output=None):
+def container(target: str, args: Sequence[Union[str, Path]], mounts: Sequence[Path] = (),
+              writing: bool = False, opcode_output: Optional[Path] = None) -> list[Union[str, Path]]:
     image = image_name(target)
     arch = target.split("/")[1]
     volume = f"php-packer-{arch}-" + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
@@ -81,6 +83,8 @@ def container(target, args, mounts=(), writing=False, opcode_output=None):
     cmd = ["docker", "run", "--pull=never", "--rm", "-i", "--platform", target, "--network=none",
            "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PACKER_TARGET={target}",
            "-v", f"{volume}:{CACHE}" + ("" if writing else ":ro")]
+    # Commands refer to tools in the Linux image or mounted build sources.
+    cmd.extend(["-e", "PKG_CONFIG=" + (os.environ.get("PKG_CONFIG") or "pkg-config --static")])
     for path in sorted({ROOT, *(p for p in mounts if not p.is_relative_to(ROOT))}):
         cmd.extend(["-v", f"{path}:{path}:ro"])
     if opcode_output is not None:
@@ -93,10 +97,9 @@ def container(target, args, mounts=(), writing=False, opcode_output=None):
     return [*cmd, image, *args]
 
 
-def verify_executable(path):
-    def inspect(flag):
-        return subprocess.check_output(["readelf", "-W", flag, path], text=True, env={**os.environ, "LC_ALL":"C"})
-    target = os.environ["PACKER_TARGET"]
+def verify_executable(path: Path, target: str) -> None:
+    def inspect(flag: str) -> str:
+        return subprocess.check_output(["readelf", "-W", flag, path], text=True, env={**os.environ, "LC_ALL": "C"})
     if target == MAC_TARGET:
         subprocess.run(["lipo", "-verify_arch", "arm64", path], check=True)
         return

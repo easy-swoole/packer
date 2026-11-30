@@ -136,7 +136,7 @@ GD 源码随 PHP 提供，位于 `sources/php-8.4.28/ext/gd/`。在目标工具�
 
 看到 `Built runtime for <目标>` 表示运行时已就绪。macOS 缓存位于 `.build/darwin-arm64/`，Linux 缓存位于对应架构的 Docker 卷。每个目标使用最近一次成功构建选中的配置。更换 PHP、扩展或编译参数后，为相应目标重新执行 `make`。只修改应用代码或保护规则时，重新运行 `packer` 即可。
 
-需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。
+需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。使用自定义 `pkg-config` 时，在执行 `make` 和 `./packer` 的环境中设置 `PKG_CONFIG`；Linux 目标使用的命令需要在构建容器内可执行。
 
 ## 示例一：打包并部署 Swoole HTTP 服务
 
@@ -280,6 +280,6 @@ mkdir -p dist
 
 包内资源读取函数现位于 `PackerRuntime` 命名空间，本次更新变更了运行时 ABI。已交付的程序可以继续执行；用新版打包器生成应用前，请为需要的目标重新执行一次 `make`。
 
-运行 `python3 tests/opcode.py`（Linux 目标加 `--target=linux/amd64` 或 `--target=linux/arm64`）可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描、方法执行和反复 `include` 的内存占用。加 `--pressure` 会额外运行共享缓存容量不足时的回归测试。
+准备好本机运行时与声明解析器后，运行 `python3 -m unittest discover -s tests` 可统一执行路径、载荷格式、链接工具配置和本机端到端测试。单独运行 `python3 tests/test_opcode.py`（Linux 目标加 `--target=linux/amd64` 或 `--target=linux/arm64`）可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描、方法执行和反复 `include` 的内存占用。加 `--pressure` 会额外运行共享缓存容量不足时的回归测试。
 
 **可选的二次开发。** 开源版使用标准 Zend opcode。若需要进一步提高逆向分析成本，可以在自己的分支中对受保护方法做 opcode 指令插花，或定制 Zend VM。Hook 已有指令时要考虑同一进程中其他 PHP 代码的执行开销。新增私有指令时需要让编译器生成该指令，并由配套的 VM 实现其语义。采用私有指令的发行版应校验包与运行时的指令版本，并测试业务行为和性能。
