@@ -138,6 +138,71 @@ GD 源码随 PHP 提供，位于 `sources/php-8.4.28/ext/gd/`。在目标工具�
 
 需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。使用自定义 `pkg-config` 时，在执行 `make` 和 `./packer` 的环境中设置 `PKG_CONFIG`；Linux 目标使用的命令需要在构建容器内可执行。
 
+## packer.json 应用清单
+
+在应用根目录运行 `"$PACKER" init`，会在当前目录创建下面这份最小清单。目录中已有 `packer.json` 时，命令会提示文件已存在。准备好 `index.php` 后即可打包。
+
+```json
+{
+  "entry": "index.php",
+  "include": ["index.php"]
+}
+```
+
+```sh
+mkdir -p dist
+"$PACKER" packer.json > dist/myapp && chmod +x dist/myapp
+./dist/myapp server start
+```
+
+程序会执行 `index.php`，入口通过 `$argv[1]` 和 `$argv[2]` 取得 `server` 和 `start`。同一项目可以有多份清单，例如 `"$PACKER" --target=linux/amd64 packer.release.json > dist/server`。PHP 版本及扩展由 `runtime.json` 配置，目标架构由 `--target` 选择，输出文件由 shell 重定向指定。
+
+### 字段参考
+
+清单是 UTF-8 JSON 对象，仅接受以下五个顶层字段。所有文件路径都相对于**清单所在目录**，即使从另一个工作目录调用打包器也是如此。
+
+| 字段 | 类型 | 必填或默认值 | 用法 |
+| --- | --- | --- | --- |
+| `entry` | 字符串 | 必填 | 启动时执行的单个 PHP 文件，可以是 `index.php`，也可以是无后缀的 `bin/console`。入口必须包含在最终收录结果中，可单独列出或由其父目录收录。 |
+| `include` | 字符串数组 | 必填 | 列出要收录的文件和目录。目录递归收录，包含隐藏文件；`"."` 表示清单所在的整个目录。应用通过 `require` 或 Composer 加载的包内依赖也要在范围内。 |
+| `exclude` | 字符串数组 | `[]` | 从收录范围排除文件或整棵目录，优先于 `include`。允许预先列出尚不存在的目录，例如 `dist`。排除父目录后，单独列入其子文件也不会收录。 |
+| `protect` | 对象 | `{}` | 键是包内文件或目录的相对路径，值为 `PRIVATE` 或 `DECLARATIONS`。规则只作用于已收录内容。非空规则默认触发 opcode 预编译。 |
+| `root_constants` | 对象 | `{}` | 键是应用使用的 PHP 常量名，值为 `BUNDLE` 或 `BINARY_DIR`。打包器在执行入口前定义这些常量。名称须匹配 `[A-Za-z_][A-Za-z0-9_]*`，并避开 PHP 或扩展已经定义的常量。 |
+
+路径使用 `/` 分隔，按字面匹配，不展开 `*` 或 `**`。清单里各级目录和文件名的大小写必须与磁盘一致，macOS 打包时也会检查。绝对路径、含 `..` 的路径和收录范围内的符号链接会报错。使用 `"include": ["."]` 时，按需排除 `.git`、`.env`、清单本身和输出目录；打包器不会读取 `.gitignore`。输出应位于最终收录范围外，且不能与输入文件同名同路径，因为 shell 会在打包开始前创建或截断输出文件。
+
+### 完整示例：包内控制器、外置依赖和日志
+
+假设项目入口是 `index.php`，控制器在 `App/HttpController/`，测试在 `App/Tests/`。下面的清单收录业务代码，把 Composer 依赖和日志留在可执行文件旁边。
+
+```json
+{
+  "entry": "index.php",
+  "include": ["index.php", "App"],
+  "exclude": ["App/Tests"],
+  "root_constants": {
+    "APP_ROOT": "BUNDLE",
+    "RUNNING_ROOT": "BINARY_DIR"
+  },
+  "protect": {
+    "App": "PRIVATE",
+    "App/HttpController": "DECLARATIONS"
+  }
+}
+```
+
+- **执行与扫描。** 两种模式都可通过 `require` 执行。用 `file_get_contents()` 读取时，`PRIVATE` 返回 `false`，`DECLARATIONS` 返回含签名、PHPDoc 和 Attributes 的声明文本。文件规则优先于目录规则，目录之间以最接近文件的一层为准。因此扫描器能读取控制器声明，`App/Tests` 下的文件则不会进入包。
+- **规则匹配。** 目录规则选中 `.php`、`.inc`、`.phtml`（后缀忽略大小写），以及含 `<?php` 或 `<?=` 标记的无后缀文件。其他后缀的 PHP 模板可按完整文件名配置。规则路径必须对应包内文件或目录，非空规则合计必须选中至少一个文件。省略 `protect` 或填 `{}` 即可普通打包。保护模式的构建依赖和 `--no-opcode` 用法见后面的源码保护示例。
+- **包内外路径。** 本例中 `APP_ROOT` 为只读的 `app://bundle`。包内控制器的 `__FILE__` 和 `__DIR__` 也使用这个前缀。`RUNNING_ROOT` 为 `dirname(PHP_BINARY)`，即二进制所在的磁盘目录。访问缺失的包内文件时，`realpath()` 返回 `false`；应用要读取外置文件时应明确使用磁盘路径。
+
+例如产物为 `dist/myapp`，部署时把 Composer 依赖放在 `dist/vendor/`，并准备可写的 `dist/log/`。若项目按普通 PSR-4 规则将 `App\` 命名空间映射到 `App/`，入口可以把外置 Composer 加载器的查找目录指向包内，同时把日志写到磁盘。
+
+```php
+$loader = require RUNNING_ROOT . '/vendor/autoload.php';
+$loader->setPsr4('App\\', APP_ROOT . '/App');
+file_put_contents(RUNNING_ROOT . '/log/app.log', "started\n", FILE_APPEND);
+```
+
 ## 示例一：打包并部署 Swoole HTTP 服务
 
 先按[从本地源码启用 Swoole](#从本地源码启用-swoole) 配置 `runtime.json`，然后在工具目录构建并启动示例服务。
@@ -164,14 +229,7 @@ file dist/server-linux-amd64
 
 ### 从单脚本扩展到 Composer 项目
 
-单脚本模式只收录指定文件。入口还要加载其他 PHP 文件、Composer 依赖或资源时，在**应用根目录**创建清单。以下命令沿用构建环境时设置的 `PACKER`。
-
-```sh
-cd /path/to/my-project              # 换成实际应用目录
-"$PACKER" init                      # 在当前目录创建 packer.json
-```
-
-假设入口是 `bin/console`，业务代码在 `src/`，需要内嵌 Composer 依赖，可以将清单改为如下内容。
+单脚本模式只收录指定文件。对于多文件项目，在应用根目录编写上文介绍的 `packer.json`。假设入口是 `bin/console`，业务代码在 `src/`，需要内嵌 Composer 依赖，可以将清单改为如下内容。
 
 ```json
 {
@@ -188,19 +246,6 @@ mkdir -p dist
 "$PACKER" packer.json > dist/myapp && chmod +x dist/myapp
 ./dist/myapp
 ```
-
-#### 路径和文件收录
-
-| 场景 | 实际行为 |
-| --- | --- |
-| 入口和收录范围 | `entry`、`include`、`exclude`、`protect` 的路径都相对于 **packer.json 所在目录**。入口必须出现在最终收录结果中。 |
-| 路径大小写 | 清单中的每一级目录和文件名都必须与磁盘拼写一致。在 macOS 上也检查，例如目录为 `App/` 时，`include`、`protect` 和 `exclude` 中写 `app/` 会报错。应用的 `require` 和资源读取同样按包内路径的大小写查找。命令行指定的清单可以位于仅允许穿越的祖先目录下，项目内部仍逐级核对拼写。 |
-| 目录和排除规则 | 收录目录会递归包含隐藏文件。按字面路径排除单个文件或整棵目录。通配符不会展开，收录路径不接受绝对路径、`..` 或符号链接。 |
-| 可执行文件的输出位置 | 二进制写入标准输出。把输出放在收录范围外，且与输入文件使用不同路径。Shell 会在打包器启动前创建或截断 `>` 后的文件。若收录 `.`，应显式排除 `dist`、日志、缓存和其他本地文件。 |
-| 包内文件 | 包根是只读的 `app://bundle`。包内 `App/Order.php` 的 `__FILE__` 是 `app://bundle/App/Order.php`，`__DIR__` 是 `app://bundle/App`。可用 `require __DIR__ . '/Helper.php'` 加载相邻文件。 |
-| 包外读写 | 可执行文件所在磁盘目录是 `dirname(PHP_BINARY)`。外置资源从这里拼接路径。日志、PID、缓存和上传文件写到可写的磁盘目录，守护进程也可以使用同一绝对路径。 |
-
-包内 `realpath()` 对照收录清单解析，文件缺失或路径越过包根时返回 `false`。例如外置了 `public/logo.png`，读取时使用 `file_get_contents(dirname(PHP_BINARY) . '/public/logo.png')`。访问 `app://bundle/public/logo.png` 只会查包内。需要优先包内、其次磁盘时，由应用入口或框架明确实现回退。
 
 #### EasySwoole 的目录约定
 
@@ -260,7 +305,7 @@ mkdir -p dist
 | `App/Controllers/Order.php` → `DECLARATIONS` | 订单方法执行原实现，类和方法可反射 | 可读到 `price(int $quantity = 2): int`、PHPDoc 和路由 Attribute，方法体已移除 |
 | `entry.php` → 未配置保护 | 正常执行 | 可读取原文件。普通文件以原始字节嵌入二进制的只读段 |
 
-**应用到自己的项目。** 如果注解工具通过反射读取已加载类的元数据，可以使用 `PRIVATE`。如果工具通过文件流扫描控制器或模型，给对应目录配置 `DECLARATIONS`。更具体的路径优先。目录规则处理 `.php`、`.inc`、`.phtml` 及含 PHP 开始标记的无后缀脚本。`.md`、`.js` 等资源中的 PHP 示例会原样保留。其他后缀的可执行模板需要在 `protect` 中显式列出文件。如果所有保护规则合计没有选中任何脚本，打包会报错并提示检查规则。声明视图会公开签名、PHPDoc、Attributes、常量和属性默认值。依赖方法体、原始行号或动态声明的工具，需要用项目实际的扫描命令验证。
+**应用到自己的项目。** 如果注解工具通过反射读取已加载类的元数据，可以使用 `PRIVATE`。如果工具通过文件流扫描控制器或模型，给对应目录配置 `DECLARATIONS`。声明视图会公开签名、PHPDoc、Attributes、常量和属性默认值。依赖方法体、原始行号或动态声明的工具，需要用项目实际的扫描命令验证。
 
 每次生成保护包时都会生成独立的 AES-256-GCM 密钥，各文件使用不同的 nonce。密钥和解密逻辑随二进制分发，这能阻止通过普通文件读取接口直接取出实现。拥有二进制和进程控制权的人仍可以分析或调试程序。
 
