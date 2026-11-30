@@ -1,0 +1,10 @@
+{
+  "php": "sources/php-8.4.28",
+  "configure": ["--enable-swoole", "--enable-gd"],
+  "extensions": {
+    "swoole": {
+      "source": "sources/swoole-6.3.0",
+      "configure": ["--disable-brotli"]
+    }
+  }
+}

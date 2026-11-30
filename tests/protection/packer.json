@@ -1,0 +1,5 @@
+{
+  "entry": "entry.php",
+  "include": ["entry.php", "App", "inspect.php"],
+  "protect": {"App": "PRIVATE", "App/Controllers": "DECLARATIONS"}
+}
