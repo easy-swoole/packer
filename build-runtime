@@ -140,7 +140,8 @@ def compile_runtime(work, php, extensions, flags, opcode):
     if code.count(anchor) != 1:
         raise ValueError("unsupported php-src CLI functions table")
     cli.write_text(code.replace(anchor, (ROOT / "runtime/resources.inc").read_text() + "\n" + anchor
-                                + "\n    PHP_FE(packer_resource_read, arginfo_packer_resource_read)"))
+                                + '\n    ZEND_NS_NAMED_FE("PackerRuntime", resource_read, '
+                                'ZEND_FN(packer_resource_read), arginfo_packer_resource_read)'))
 
     standard = work / "ext/standard/file.c"
     source = standard.read_text()
@@ -179,6 +180,12 @@ def compile_runtime(work, php, extensions, flags, opcode):
             subprocess.run([*make, f"PACKER_WORK={probe}", probe / "cli.o"], cwd=work, check=True)
             subprocess.run([*make, "-s", f"SAPI_CLI_PATH={work}/opcode-php",
                             f"PACKER_OBJECTS={probe}/cli.o", "packer-link"], cwd=work, check=True)
+            # PHP documents --repeat as internal. Exercise the same script-file mode used for packaging.
+            repeat_probe = probe / "repeat.php"
+            repeat_probe.write_text("<?php function packer_repeat_probe() {} echo 'request OK', PHP_EOL;")
+            result = subprocess.check_output([work / "opcode-php", "-n", "--repeat=2", repeat_probe], text=True)
+            if result.splitlines().count("request OK") != 2:
+                raise ValueError("opcode compiler requires two isolated requests with --repeat=2")
         verify_executable(probe / "app")
         subprocess.run([probe / "app"], check=True)
 

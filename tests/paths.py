@@ -1,5 +1,6 @@
 """Check manifest spelling on both case-sensitive and case-insensitive build hosts."""
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
@@ -11,7 +12,8 @@ if sys.path[0] == str(Path(__file__).resolve().parent):
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-collect = runpy.run_path(str(ROOT / "packer"))["collect"]
+packer = runpy.run_path(str(ROOT / "packer"))
+collect = packer["collect"]
 
 
 class ManifestPaths(unittest.TestCase):
@@ -41,6 +43,29 @@ class ManifestPaths(unittest.TestCase):
             manifest.write_text(json.dumps(config))
             with self.assertRaisesRegex(ValueError, "symlink"):
                 collect(manifest)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can list search-only directories")
+    def test_source_through_search_only_ancestor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            transit = Path(temporary).resolve() / "transit"
+            project = transit / "project"
+            project.mkdir(parents=True)
+            (project / "Index.php").touch()
+            manifest = project / "packer.json"
+            manifest.write_text(json.dumps({"entry": "Index.php", "include": ["Index.php"]}))
+            transit.chmod(0o111)
+            try:
+                root = Path(manifest.anchor)
+                packer["check_spelling"](root, manifest.relative_to(root), "source", {})
+                self.assertEqual(collect(manifest)[0], "Index.php")
+                with self.assertRaisesRegex(ValueError, "case mismatch"):
+                    packer["check_spelling"](root, manifest.with_name("PACKER.JSON").relative_to(root), "source", {})
+                project.chmod(0o111)
+                with self.assertRaises(PermissionError):
+                    collect(manifest)
+            finally:
+                project.chmod(0o700)
+                transit.chmod(0o700)
 
     def test_distinct_case_sensitive_names(self):
         with tempfile.TemporaryDirectory() as temporary:

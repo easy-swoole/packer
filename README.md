@@ -35,12 +35,12 @@ PHP packer 是一个从源码构建的 PHP CLI 应用打包工具。你选定 PH
 
 | 构建目标 | 系统依赖放在哪里 |
 | --- | --- |
-| Apple Silicon macOS | 在 Mac 上安装 Xcode Command Line Tools、autoconf、pkg-config 和扩展需要的开发库。默认示例涉及 OpenSSL、libpng 和 zlib。头文件和库需要能被本机编译器、pkg-config 找到。 |
+| Apple Silicon macOS | 在 Mac 上安装 Xcode Command Line Tools、autoconf、pkg-config 和扩展需要的开发库。使用源码保护时需要 OpenSSL；启用 GD 时需要 libpng 和 zlib。头文件和库需要能被本机编译器、pkg-config 找到。 |
 | Linux amd64 / arm64 | 在 Mac 上启动支持对应架构的 Docker Desktop。Linux 编译器、开发包和静态库由 `runtime/Dockerfile` 安装在镜像里。新增扩展依赖其他系统库时，把相应开发包和静态库加到该文件，再执行目标平台的构建命令。首次准备镜像需要联网。 |
 
 ### 2. 放置 PHP 源码、扩展源码和应用依赖
 
-下载选定版本的**源码包**，解压到工具目录的 `sources/`。PHP 和每个外部扩展各占一个子目录。以下用当前模板的 PHP 8.4.28 和 Swoole 6.3.0 举例。下载入口见 [PHP 官方发行页](https://www.php.net/releases/) 和 [Swoole 官方发行页](https://github.com/swoole/swoole-src/releases)。
+下载选定版本的**源码包**，解压到工具目录的 `sources/`。PHP 和每个外部扩展各占一个子目录。默认构建只需准备 PHP 8.4.28 源码。运行后面的 Swoole 服务示例时，再准备 Swoole 6.3.0 源码。下载入口见 [PHP 官方发行页](https://www.php.net/releases/) 和 [Swoole 官方发行页](https://github.com/swoole/swoole-src/releases)。
 
 ```text
 pack/
@@ -51,7 +51,7 @@ pack/
 │   ├── php-8.4.28/
 │   │   ├── sapi/cli/php_cli.c
 │   │   └── ext/gd/              # PHP 自带扩展
-│   └── swoole-6.3.0/
+│   └── swoole-6.3.0/            # 可选，仅用于启用 Swoole 的构建
 │       └── config.m4            # Swoole 源码根目录的标志文件
 ├── runtime/
 │   ├── runtime.example.json     # make init 使用的模板
@@ -61,11 +61,11 @@ pack/
 └── tests/
 ```
 
-**检查解压层级。** 在 `pack/` 运行以下命令，应能看到两个文件。如果解压出的目录名是 `swoole-src-6.3.0`，可以保留原名，然后把 `runtime.json` 的 `source` 改成实际目录。构建器会把外部扩展复制到 PHP 工作副本的 `ext/`，原始源码可以供多个目标复用。
+**检查解压层级。** 在工具目录确认 PHP 源码入口存在。启用 Swoole 时，再检查它的 `config.m4`。如果解压出的目录名是 `swoole-src-6.3.0`，可以保留原名，然后把 `runtime.json` 的 `source` 改成实际目录。构建器会把外部扩展复制到 PHP 工作副本的 `ext/`，原始源码可以供多个目标复用。
 
 ```sh
 ls sources/php-8.4.28/sapi/cli/php_cli.c
-ls sources/swoole-6.3.0/config.m4
+ls sources/swoole-6.3.0/config.m4    # 仅启用 Swoole 时检查
 ```
 
 这几类依赖在不同阶段使用。**PHP 自带扩展**（如 GD）已在 `sources/php-8.4.28/ext/`。**外部 PHP 扩展**（如 Swoole）各自在 `sources/` 下保留独立源码目录。**Composer 包**属于业务应用，在应用根目录用 `composer install` 安装到该项目的 `vendor/`，到打包阶段再决定内嵌或外置。
@@ -79,12 +79,40 @@ PACKER="$PWD/packer"
 make init                           # 首次生成 runtime.json
 ```
 
-如果已有 `runtime.json`，直接编辑即可。下面是模板的默认配置。
+如果已有 `runtime.json`，直接编辑即可。`php` 和扩展的 `source` 路径相对于这份配置文件，也可以填写绝对路径。
+
+#### 默认配置
+
+`make init` 只指定 PHP 源码。Swoole 和 GD 都是可选扩展，按应用需要启用。
 
 ```json
 {
   "php": "sources/php-8.4.28",
-  "configure": ["--enable-swoole", "--enable-gd"],
+  "configure": [],
+  "extensions": {}
+}
+```
+
+#### 只启用 GD
+
+GD 源码随 PHP 提供，位于 `sources/php-8.4.28/ext/gd/`。在目标工具链中准备好 libpng 和 zlib，然后在 `runtime.json` 的顶层启用 GD。
+
+```json
+{
+  "php": "sources/php-8.4.28",
+  "configure": ["--enable-gd"],
+  "extensions": {}
+}
+```
+
+#### 从本地源码启用 Swoole
+
+把 Swoole 源码解压到 `sources/swoole-6.3.0/`，确认目录下有 `config.m4`。顶层 `configure` 启用 Swoole，`extensions.swoole.source` 指定源码目录，`extensions.swoole.configure` 填写该扩展的编译选项。下面的示例关闭 Brotli 支持。
+
+```json
+{
+  "php": "sources/php-8.4.28",
+  "configure": ["--enable-swoole"],
   "extensions": {
     "swoole": {
       "source": "sources/swoole-6.3.0",
@@ -94,9 +122,7 @@ make init                           # 首次生成 runtime.json
 }
 ```
 
-- `php` 和扩展的 `source` 都相对于 **这份 runtime.json 所在的目录**，也接受绝对路径。
-- 顶层 `configure` 决定 PHP 启用哪些功能。比如 GD 随 php-src 提供，在这里写 `--enable-gd` 即可。构建器从 `--disable-all` 起步，应用依赖的可选扩展需要显式启用。
-- Swoole 等外部扩展另在 `extensions` 登记源码。示例在顶层启用 Swoole，在 `extensions.swoole.configure` 里关闭 Brotli。每个数组元素是一个参数，它们最终传给同一次 PHP `configure`。扩展需要的系统库也要在目标工具链中准备好。
+如果同时需要 GD 和 Swoole，把上例的顶层 `configure` 改为 `["--enable-swoole", "--enable-gd"]` 即可。更新配置后，为目标平台重新执行 `make`。
 
 ### 4. 为目标平台编译运行时
 
@@ -114,9 +140,10 @@ make init                           # 首次生成 runtime.json
 
 ## 示例一：打包并部署 Swoole HTTP 服务
 
-在工具目录执行。先按上表完成所需目标的构建，示例要求运行时已启用 Swoole。
+先按[从本地源码启用 Swoole](#从本地源码启用-swoole) 配置 `runtime.json`，然后在工具目录构建并启动示例服务。
 
 ```sh
+make
 mkdir -p dist
 ./packer examples/swoole/server.php > dist/server && chmod +x dist/server
 ./dist/server server start 9501
@@ -167,7 +194,7 @@ mkdir -p dist
 | 场景 | 实际行为 |
 | --- | --- |
 | 入口和收录范围 | `entry`、`include`、`exclude`、`protect` 的路径都相对于 **packer.json 所在目录**。入口必须出现在最终收录结果中。 |
-| 路径大小写 | 清单中的每一级目录和文件名都必须与磁盘拼写一致。在 macOS 上也检查，例如目录为 `App/` 时，`include`、`protect` 和 `exclude` 中写 `app/` 会报错。应用的 `require` 和资源读取同样按包内路径的大小写查找。 |
+| 路径大小写 | 清单中的每一级目录和文件名都必须与磁盘拼写一致。在 macOS 上也检查，例如目录为 `App/` 时，`include`、`protect` 和 `exclude` 中写 `app/` 会报错。应用的 `require` 和资源读取同样按包内路径的大小写查找。命令行指定的清单可以位于仅允许穿越的祖先目录下，项目内部仍逐级核对拼写。 |
 | 目录和排除规则 | 收录目录会递归包含隐藏文件。按字面路径排除单个文件或整棵目录。通配符不会展开，收录路径不接受绝对路径、`..` 或符号链接。 |
 | 可执行文件的输出位置 | 二进制写入标准输出。把输出放在收录范围外，且与输入文件使用不同路径。Shell 会在打包器启动前创建或截断 `>` 后的文件。若收录 `.`，应显式排除 `dist`、日志、缓存和其他本地文件。 |
 | 包内文件 | 包根是只读的 `app://bundle`。包内 `App/Order.php` 的 `__FILE__` 是 `app://bundle/App/Order.php`，`__DIR__` 是 `app://bundle/App`。可用 `require __DIR__ . '/Helper.php'` 加载相邻文件。 |
@@ -249,9 +276,9 @@ mkdir -p dist
 
 `--no-opcode` 仍执行 `PRIVATE` 和 `DECLARATIONS` 的保护规则，运行时会解密 PHP 文本并编译。默认的 opcode 路径则直接恢复编译结果，其中包含字面量和反射元数据。两种路径都允许分析业务逻辑。
 
-打包器分批启动目标 PHP，每份文件在独立的 Zend 请求里编译。运行时按保护文件数量与编译镜像大小估算 OPcache 配额，最低保留 10,000 个键和 128 MiB 共享内存。同一请求再次 `include` 已验证且仍有效的脚本时，可以直接复用共享 opcode。包外 PHP 文件也可能占用这块缓存。如果缓存确实耗尽或正在等待重启，首次加载新的受保护脚本会明确报错，避免常驻进程反复分配私有内存。
+打包器分批启动目标 PHP，每份文件在独立的 Zend 请求里编译。由于 PHP CLI 将 `--repeat` 标为内部选项，构建运行时时会验证它确实能连续执行两次独立请求。运行时按保护文件数量与编译镜像大小估算 OPcache 配额，最低保留 10,000 个键和 128 MiB 共享内存。同一请求再次 `include` 已验证且仍有效的脚本时，可以直接复用共享 opcode。包外 PHP 文件也可能占用这块缓存。如果缓存确实耗尽或正在等待重启，首次加载新的受保护脚本会明确报错，避免常驻进程反复分配私有内存。
 
-这次更新变更了运行时 ABI。已交付的程序可以继续执行；用新版打包器生成应用前，请为需要的目标重新执行一次 `make`。
+包内资源读取函数现位于 `PackerRuntime` 命名空间，本次更新变更了运行时 ABI。已交付的程序可以继续执行；用新版打包器生成应用前，请为需要的目标重新执行一次 `make`。
 
 运行 `python3 tests/opcode.py`（Linux 目标加 `--target=linux/amd64` 或 `--target=linux/arm64`）可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描、方法执行和反复 `include` 的内存占用。加 `--pressure` 会额外运行共享缓存容量不足时的回归测试。
 

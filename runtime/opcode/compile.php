@@ -3,16 +3,32 @@ declare(strict_types=1);
 
 use PackerRuntime\Bundle;
 
-require dirname(__DIR__) . '/bootstrap.php';
 // CLI --repeat starts a fresh Zend request for each file in this batch.
-[$script, $queue] = $argv;
+[, $queue] = $argv;
 $cursor = "$queue/cursor";
-if (is_file("$queue/failed")) {
+$failed = "$queue/failed";
+if (is_file($failed)) {
     exit(1);
 }
-$index = is_file($cursor) ? (int) file_get_contents($cursor) : 0;
-[$name, $path, $number] = json_decode(file_get_contents("$queue/$index.json"), true, flags: JSON_THROW_ON_ERROR);
+// A Zend bailout can skip catch/finally. Only a fully recorded job clears this marker.
+if (!touch($failed)) {
+    exit(1);
+}
+$context = 'opcode queue';
 try {
+    require dirname(__DIR__) . '/bootstrap.php';
+    $index = is_file($cursor) ? file_get_contents($cursor) : '0';
+    if (!is_string($index) || !preg_match('/^[0-9]+$/D', $index)) {
+        throw new RuntimeException("invalid queue cursor");
+    }
+    $context = "opcode queue record $index";
+    $job = json_decode(file_get_contents("$queue/$index.json"), true, flags: JSON_THROW_ON_ERROR);
+    if (!is_array($job) || !array_is_list($job) || count($job) !== 3 ||
+        !is_string($job[0]) || !is_string($job[1]) || !is_int($job[2]) || $job[2] < 0) {
+        throw new RuntimeException("invalid compilation record");
+    }
+    [$name, $path, $number] = $job;
+    $context = $name;
     $source = file_get_contents($path);
     if ($source === false) {
         throw new RuntimeException("cannot read source");
@@ -41,12 +57,16 @@ try {
             break;
         }
     }
-    if (file_put_contents("$queue/digests", hash('sha256', $source) . "\n", FILE_APPEND) === false ||
-        file_put_contents($cursor, (string) ($index + 1)) === false) {
+    $digest = hash('sha256', $source) . "\n";
+    $next = (string) ((int) $index + 1);
+    if (file_put_contents("$queue/digests", $digest, FILE_APPEND) !== strlen($digest) ||
+        file_put_contents($cursor, $next) !== strlen($next)) {
         throw new RuntimeException("cannot record compilation result");
     }
+    if (!unlink($failed)) {
+        throw new RuntimeException("cannot complete queue record");
+    }
 } catch (Throwable $error) {
-    touch("$queue/failed");
-    fwrite(STDERR, "packer: $name: {$error->getMessage()}\n");
+    fwrite(STDERR, "packer: $context: {$error->getMessage()}\n");
     exit(1);
 }

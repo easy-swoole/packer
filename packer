@@ -36,6 +36,12 @@ def check_spelling(root, path, field, names, optional=False):
         if parent not in names:
             try:
                 names[parent] = set(os.listdir(parent))
+            except PermissionError:
+                if field != "source":
+                    raise
+                # A CLI source can be reached through an ancestor with search permission only.
+                parent = parent / part
+                continue
             except (NotADirectoryError, FileNotFoundError):
                 if optional:
                     return

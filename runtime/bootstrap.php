@@ -79,7 +79,7 @@ final class Bundle
             return '';
         }
         $data = $this->contents === null
-            ? \packer_resource_read($this->offset + $this->position, $count)
+            ? \PackerRuntime\resource_read($this->offset + $this->position, $count)
             : substr($this->contents, $this->position, $count);
         $this->position += strlen($data);
         return $data;

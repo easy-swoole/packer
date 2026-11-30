@@ -36,6 +36,9 @@ with tempfile.TemporaryDirectory() as tmp:
     shutil.copy(ROOT / "runtime/protection/vendor/composer/ClassLoader.php", project)
     entry = project / "entry.php"
     entry.write_text(entry.read_text().replace("require $path;", r"""
+function packer_resource_read() { return 'application'; }
+check(packer_resource_read() === 'application');
+check(function_exists('PackerRuntime\resource_read'));
 require __DIR__ . '/ClassLoader.php';
 $loader = new Composer\Autoload\ClassLoader();
 $loader->setPsr4('Probe\\', __DIR__ . '/App/Controllers');
@@ -97,11 +100,24 @@ if (($argv[1] ?? '') === '--pressure') {
     # Inspect authenticated records before linking. A strings scan of ciphertext
     # would also pass for the former source-encryption format.
     _, files, _, _, protected = packer["collect"](manifest)
-    archive, _ = packer["seal_files"](files, protected, target, project)
+    archive, runtime = packer["seal_files"](files, protected, target, project)
     assert archive["opcode"] and len(archive["files"]) == len(protected)
     for record in archive["files"]:
         subprocess.run(["php", "-r", CHECK_IMAGE], input=json.dumps([record, archive["key"]]),
                        text=True, check=True)
+
+    # Corrupt metadata must stop the batch once even when the CLI repeats the request.
+    queue = work / "bad-queue"
+    queue.mkdir()
+    (queue / "0.json").write_text("{")
+    cmd = [Path(runtime) / "opcode-php", "-n", "--repeat=4", ROOT / "runtime/opcode/compile.php"]
+    if target == packer["MAC_TARGET"]:
+        cmd.append(queue)
+    else:
+        cmd = packer["container"](target, [*cmd, "/packer-output"], opcode_output=queue)
+    result = subprocess.run(cmd, capture_output=True)
+    assert result.returncode and result.stderr.splitlines() == [b"packer: opcode queue record 0: Syntax error"], result.stderr
+    assert (queue / "failed").exists() and not (queue / "digests").exists()
 
     # Missing and empty protect objects, and a stand-alone script, use ordinary packaging.
     simple = work / "simple.php"
