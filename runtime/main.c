@@ -12,21 +12,26 @@ extern void packer_install_protection(void);
 int main(int argc, char **argv)
 {
     /* The extra argv[0] after -- preserves the invoked name inside PHP. */
-    char **args = calloc((size_t)argc + 6, sizeof(*args));
+    char *options[] = {
+        "-n",
+#ifdef PACKER_OPCODE
+        "-dopcache.enable_cli=1",
+#endif
+        "-r", (char *)packer_bootstrap, "--"
+    };
+    const int option_count = (int)(sizeof(options) / sizeof(options[0]));
+    char **args = calloc((size_t)argc + option_count + 2, sizeof(*args));
     if (!args) {
         perror("packer");
         return 1;
     }
     args[0] = argv[0];
-    args[1] = "-n";
-    args[2] = "-r";
-    args[3] = (char *)packer_bootstrap;
-    args[4] = "--";
-    memcpy(args + 5, argv, (size_t)argc * sizeof(*argv));
+    memcpy(args + 1, options, sizeof(options));
+    memcpy(args + 1 + option_count, argv, (size_t)argc * sizeof(*argv));
 #ifdef PACKER_PROTECTED
     packer_install_protection();
 #endif
-    int status = packer_php_main(argc + 5, args);
+    int status = packer_php_main(argc + 1 + option_count, args);
     free(args);
     return status;
 }

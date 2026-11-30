@@ -39,7 +39,8 @@ def protected_index(work, archive):
             if not 0 <= length <= 0x7fffffff:
                 raise ValueError("unsupported protected file size")
             uri = "app://bundle/" + item["name"]
-            aad = "PACKER1/" + item["mode"] + "/" + uri
+            format_id = "PACKER-OPCODE1" if archive.get("opcode") else "PACKER1"
+            aad = format_id + "/" + item["mode"] + "/" + uri
             declarations.append(f"    {{{c_string(uri)}, {c_string(aad)}, {data.tell()}, {length}}},")
             data.write(raw)
     declarations.append("};")
@@ -48,7 +49,7 @@ def protected_index(work, archive):
 
 def link():
     target = os.environ["PACKER_TARGET"]
-    runtime = runtime_dir(target)
+    runtime = Path(sys.argv[1]) if len(sys.argv) == 2 else runtime_dir(target)
     with tempfile.TemporaryDirectory(prefix="packer-", dir="/tmp") as tmp:
         work = Path(tmp)
         with (work / "payload").open("wb") as public:
@@ -58,7 +59,11 @@ def link():
         objects = [work / "main.o", work / "payload.o"]
         main_flags = []
         if trailer:
-            protected_index(work, json.loads(trailer))
+            archive = json.loads(trailer)
+            protected_index(work, archive)
+            if archive.get("opcode"):
+                main_flags.append("-DPACKER_OPCODE")
+                make.append("PACKER_LOADER_FLAGS=-DPACKER_OPCODE")
             symbols.append(("packer_ciphertext", "ciphertext"))
             main_flags.append("-DPACKER_PROTECTED")
             make.extend(["-f", ROOT / "runtime/protection/link.mk", f"PACKER_WORK={work}",

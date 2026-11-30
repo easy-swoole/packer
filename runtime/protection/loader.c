@@ -16,7 +16,14 @@ extern const unsigned char packer_ciphertext[], packer_ciphertext_end[];
 #include "protected-index.inc"
 
 static zend_op_array *(*previous_compile)(zend_file_handle *, int);
+#ifdef PACKER_OPCODE
+#include "Zend/zend_extensions.h"
+extern zend_extension zend_extension_entry;
+extern zend_op_array *packer_restore_opcodes(zend_string *, const unsigned char *, size_t);
+static void (*previous_activate)(void);
+#else
 static zend_result (*previous_startup)(void);
+#endif
 
 static int compare_uri(const void *uri, const void *record)
 {
@@ -76,14 +83,39 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
         return NULL;
     }
 
+#ifdef PACKER_OPCODE
+    zend_op_array *compiled = packer_restore_opcodes(fh->opened_path, plain, file->length);
+    OPENSSL_cleanse(plain, file->length);
+    efree(plain);
+#else
     memset(plain + file->length, 0, ZEND_MMAP_AHEAD);
     fh->buf = (char *)plain; /* Zend owns this buffer through zend_destroy_file_handle. */
     fh->len = file->length;
     zend_op_array *compiled = compile_file(fh, type);
     OPENSSL_cleanse(plain, file->length);
+#endif
     return compiled;
 }
 
+#ifdef PACKER_OPCODE
+/* Request activation follows OPcache startup, so our loader sees bundle includes first. */
+static void activate_compiler(void)
+{
+    if (previous_activate) {
+        previous_activate();
+    }
+    if (zend_compile_file != compile_protected) {
+        previous_compile = zend_compile_file;
+        zend_compile_file = compile_protected;
+    }
+}
+
+void packer_install_protection(void)
+{
+    previous_activate = zend_extension_entry.activate;
+    zend_extension_entry.activate = activate_compiler;
+}
+#else
 static zend_result install_compiler(void)
 {
     if (previous_startup && previous_startup() != SUCCESS) {
@@ -99,3 +131,4 @@ void packer_install_protection(void)
     previous_startup = zend_post_startup_cb;
     zend_post_startup_cb = install_compiler;
 }
+#endif

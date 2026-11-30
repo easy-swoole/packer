@@ -232,3 +232,23 @@ mkdir -p dist
 **应用到自己的项目。** 如果注解工具通过反射读取已加载类的元数据，可以使用 `PRIVATE`。如果工具通过文件流扫描控制器或模型，给对应目录配置 `DECLARATIONS`。更具体的路径优先。目录规则处理 `.php`、`.inc`、`.phtml` 及含 PHP 开始标记的文件，其他资源正常读取。声明视图会公开签名、PHPDoc、Attributes、常量和属性默认值。依赖方法体、原始行号或动态声明的工具，需要用项目实际的扫描命令验证。
 
 每次生成保护包时都会生成独立的 AES-256-GCM 密钥，各文件使用不同的 nonce。密钥和解密逻辑随二进制分发，这能阻止通过普通文件读取接口直接取出实现。拥有二进制和进程控制权的人仍可以分析或调试程序。
+
+### 实验选项：预编译受保护的 PHP 文件
+
+在 Apple Silicon Mac 上，使用 PHP 8.4.28 源码可为现有保护规则启用 opcode 模式。在工具目录执行以下命令。首次使用声明视图时先按上文安装解析器。
+
+```sh
+make OPCODE=1
+mkdir -p dist
+./packer --opcode tests/protection/packer.json > dist/order-opcode && chmod +x dist/order-opcode
+./dist/order-opcode
+# 预期输出 protection OK
+```
+
+`make OPCODE=1` 构建匹配的编译器并将 OPcache 链接进本机运行时。`--opcode` 在打包时用该编译器逐个处理受保护的文件，以包内 URI 作为文件名，再加密编译结果。执行时加载器在内存中校验、恢复脚本，并由标准 Zend VM 执行。普通文件仍按原有方式收录。`PRIVATE` 的文件读取限制和 `DECLARATIONS` 的可读声明保持相同。该选项需要包含 `protect` 规则的项目清单。
+
+此原型限定 `darwin/arm64` 和 PHP 8.4.28。编译产物包含 opcode、执行所需的字面量及反射元数据，仍然可以分析业务逻辑。未指定 `--opcode` 时沿用原有的源码保护格式。
+
+运行 `python3 tests/opcode.py` 可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描与方法执行。
+
+**可选的二次开发。** 开源版使用标准 Zend opcode。若需要进一步提高逆向分析成本，可以在自己的分支中对受保护方法做 opcode 指令插花，或定制 Zend VM。Hook 已有指令时要考虑同一进程中其他 PHP 代码的执行开销。新增私有指令时需要让编译器生成该指令，并由配套的 VM 实现其语义。采用私有指令的发行版应校验包与运行时的指令版本，并测试业务行为和性能。

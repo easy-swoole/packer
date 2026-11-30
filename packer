@@ -102,14 +102,35 @@ def php_bytes(data):
     return f"base64_decode('{encoded}')"
 
 
-def write_payload(output, entry, files, directories, roots, protected):
+def seal_files(files, protected, compiler):
+    inputs = [[name, str(files[name]), mode] for name, mode in sorted(protected.items())]
+    with tempfile.TemporaryDirectory(prefix="packer-opcache-") as tmp:
+        if compiler:
+            cmd = [compiler, "-n", "-ddisplay_errors=stderr",
+                   "-dopcache.enable_cli=1", "-dopcache.file_cache_only=1",
+                   f"-dopcache.file_cache={tmp}", "-dopcache.file_update_protection=0",
+                   "-dopcache.validate_timestamps=0", "-dopcache.optimization_level=0",
+                   ROOT / "runtime/opcode/compile.php"]
+            for record in inputs:
+                name, path, _ = record
+                result = subprocess.run(cmd, input=json.dumps([name, path]).encode(),
+                                        stdout=subprocess.PIPE, check=True)
+                # PHP 8.4 appends the canonical script URI directly to the system ID.
+                caches = list(Path(tmp).glob("*app:"))
+                image = caches[0] / "bundle" / (name + ".bin") if len(caches) == 1 else None
+                if image is None or not image.is_file():
+                    raise ValueError(f"OPcache did not compile {name}")
+                record.extend([str(image), result.stdout.decode("ascii").strip()])
+        result = subprocess.run(["php", ROOT / "runtime/protection/seal.php"],
+                                input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
+        return json.loads(result.stdout)
+
+
+def write_payload(output, entry, files, directories, roots, protected, compiler=None):
     sealed = None
     views = {}
     if protected:
-        inputs = [[name, str(files[name]), mode] for name, mode in sorted(protected.items())]
-        result = subprocess.run(["php", ROOT / "runtime/protection/seal.php"],
-                                input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
-        sealed = json.loads(result.stdout)
+        sealed = seal_files(files, protected, compiler)
         views = {record["name"]: record.pop("view") for record in sealed["files"]}
 
     # Keep the bootstrap separate from user code. require preserves PHP file semantics.
@@ -152,19 +173,34 @@ def write_payload(output, entry, files, directories, roots, protected):
         output.write(json.dumps(sealed, separators=(",", ":")).encode())
 
 
-def pack(source, target):
+def pack(source, target, opcode=False):
+    compiler = None
     linker = ROOT / "runtime/link-payload"
+    if opcode and target != MAC_TARGET:
+        raise ValueError("--opcode currently supports darwin/arm64 only")
     if target == MAC_TARGET:
         check_native_host()
-        runtime_dir(target)
+        try:
+            runtime = runtime_dir(target)
+        except ValueError as error:
+            if opcode:
+                raise ValueError("missing opcode runtime; run make OPCODE=1") from error
+            raise
         cmd = [sys.executable, linker]
+        if opcode:
+            compiler = runtime / "opcode-php"
+            if not compiler.is_file():
+                raise ValueError("missing matching opcode compiler; run make OPCODE=1")
+            cmd.append(runtime)  # Pin the linker to the same build as the compiler.
     else:
         cmd = container(target, ["python3", linker])
     if sys.stdout.isatty():
         raise ValueError("redirect stdout to the output executable")
     entry, files, directories, roots, protected = collect(source)
+    if opcode and not protected:
+        raise ValueError("--opcode requires a manifest with protected PHP files")
     with tempfile.TemporaryFile() as payload:
-        write_payload(payload, entry, files, directories, roots, protected)
+        write_payload(payload, entry, files, directories, roots, protected, compiler)
         payload.seek(0)
         subprocess.run(cmd, stdin=payload, check=True,
                        env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -174,23 +210,24 @@ def pack(source, target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="将 PHP 脚本或项目打包成可执行文件，输出到标准输出。",
-        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] source",
+        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode] source",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="编译配置：在工具目录执行 make init 生成 runtime.json。\n\n"
                "示例\n  ./packer init\n  ./packer index.php > app\n"
                "  ./packer --target=linux/amd64 packer.json > app\n  chmod +x app && ./app",
     )
     parser.add_argument("source", nargs="?", help="init 在当前目录创建 packer.json，也可直接指定 PHP 文件或打包清单")
+    parser.add_argument("--opcode", action="store_true", help="实验模式：预编译受保护 PHP 文件（darwin/arm64）")
     parser.add_argument("--target", choices=TARGETS, help="默认使用本机平台，其他目标可用 make TARGET=平台/架构 构建")
     try:
         args = parser.parse_args()
         if args.source is None:
-            if args.target:
+            if args.target or args.opcode:
                 parser.error("请指定要打包的 PHP 文件或清单")
             parser.print_help()
         elif args.source == "init":
-            if args.target:
-                parser.error("--target 仅用于打包")
+            if args.target or args.opcode:
+                parser.error("--target 和 --opcode 仅用于打包")
             try:
                 with Path("packer.json").open("x", encoding="utf-8") as manifest:
                     json.dump({"entry": "index.php", "include": ["index.php"]}, manifest, indent=2)
@@ -199,7 +236,7 @@ if __name__ == "__main__":
                 sys.exit("packer: 当前目录已存在 packer.json，已保留原文件")
             print("已创建 packer.json，请根据项目调整 entry 和 include。")
         else:
-            pack(Path(args.source).resolve(strict=True), args.target or host_target())
+            pack(Path(args.source).resolve(strict=True), args.target or host_target(), args.opcode)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)  # The linker or Docker printed the diagnostic.
     except (OSError, ValueError) as exc:

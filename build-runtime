@@ -63,13 +63,16 @@ def settings(config):
     return php, sources, flags
 
 
-def fingerprint(php, extensions, flags):
+def fingerprint(php, extensions, flags, opcode):
     digest = hashlib.sha256()
     env = {k: os.getenv(k) for k in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
                                       "LIBS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PACKER_IMAGE_ID")}
     digest.update(json.dumps([flags, env, platform.platform()]).encode())
     for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc"]:
         digest.update(path.read_bytes())
+    if opcode:
+        for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk"]:
+            digest.update(path.read_bytes())
     for name, root in [("php-src", php), *sorted(extensions.items())]:
         digest.update(os.fsencode(root))
         for folder, dirs, files in os.walk(root, followlinks=True):
@@ -83,10 +86,34 @@ def fingerprint(php, extensions, flags):
     return digest.hexdigest()[:24]
 
 
-def compile_runtime(work, php, extensions, flags):
+def prepare_opcode_sources(work):
+    main = work / "main/main.c"
+    source = main.read_text()
+    anchor = "\tphp_ini_register_extensions();"
+    if source.count(anchor) != 1:
+        raise ValueError("unsupported PHP module startup")
+    main.write_text(source.replace(anchor, "\textern zend_extension zend_extension_entry;\n"
+                                   "\tzend_register_extension(&zend_extension_entry, NULL);\n" + anchor))
+    accelerator = work / "ext/opcache/ZendAccelerator.c"
+    source = accelerator.read_text()
+    anchor = 'zend_string_starts_with_literal(filename, "phar://");'
+    if source.count(anchor) != 1:
+        raise ValueError("unsupported OPcache stream policy")
+    # Only the pack-time CLI enables filesystem caching for app:// scripts.
+    stream_check = '(file_cache_only && zend_string_starts_with_literal(filename, "app://bundle/")) ||'
+    accelerator.write_text(source.replace(anchor, stream_check + "\n\t       " + anchor)
+                           + (ROOT / "runtime/opcode/activate.inc").read_text())
+    with (work / "ext/opcache/zend_file_cache.c").open("a") as target:
+        target.write((ROOT / "runtime/opcode/restore.inc").read_text())
+
+
+def compile_runtime(work, php, extensions, flags, opcode):
     shutil.copytree(php, work, dirs_exist_ok=True, ignore=IGNORE)
     for name, source in extensions.items():
         shutil.copytree(source, work / "ext" / name, ignore=IGNORE)
+
+    if opcode:
+        prepare_opcode_sources(work)
 
     cli = work / "sapi/cli/php_cli.c"
     code, count = re.subn(r"(?m)^int main\((int argc, char \*argv\[\])\)",
@@ -107,6 +134,9 @@ def compile_runtime(work, php, extensions, flags):
         subprocess.run(["./buildconf", "--force"], cwd=work, check=True)
     subprocess.run(["./configure", "--enable-option-checking=fatal", "--disable-all", "--enable-cli",
                     "--disable-cgi", "--disable-phpdbg", "--without-pear", *flags], cwd=work, check=True)
+    if opcode:
+        with (work / "Makefile").open("a") as output:
+            output.write("\n" + (ROOT / "runtime/opcode/link.mk").read_text())
     make = ["make", "-f", "Makefile", "-f", ROOT / "runtime/link.mk"]
     jobs = os.environ.get("JOBS", str(min(os.cpu_count() or 1, 8)))
     subprocess.run([*make, "-j" + jobs, "packer-objects"], cwd=work, check=True)
@@ -122,24 +152,34 @@ def compile_runtime(work, php, extensions, flags):
             subprocess.run(["cc", "-c", source, "-o", probe / (source.stem + ".o")], check=True)
         subprocess.run([*make, "-s", f"SAPI_CLI_PATH={probe}/app",
                         f"PACKER_OBJECTS={probe}/main.o {probe}/probe.o", "packer-link"], cwd=work, check=True)
+        if opcode:
+            (probe / "cli.c").write_text("extern int packer_php_main(int, char **);\n"
+                                         "int main(int argc, char **argv) { return packer_php_main(argc, argv); }\n")
+            subprocess.run(["cc", "-c", probe / "cli.c", "-o", probe / "cli.o"], check=True)
+            subprocess.run([*make, "-s", f"SAPI_CLI_PATH={work}/opcode-php",
+                            f"PACKER_OBJECTS={probe}/cli.o", "packer-link"], cwd=work, check=True)
         verify_executable(probe / "app")
         subprocess.run([probe / "app"], check=True)
 
 
-def build(config, target):
+def build(config, target, opcode=False):
     php, extensions, flags = settings(config)
+    if opcode:
+        if target != MAC_TARGET or "#define PHP_VERSION_ID 80428" not in (php / "main/php_version.h").read_text().splitlines():
+            raise ValueError("opcode prototype requires PHP 8.4.28 on darwin/arm64")
+        flags += ["--enable-opcache", "--disable-opcache-jit"]
     directory = cache_dir(target)
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        key = fingerprint(php, extensions, flags)
+        key = fingerprint(php, extensions, flags, opcode)
         work = directory / ("runtime-" + key)
         if not (work / ".complete").exists():
             print(f"Building from {php}", flush=True)
             # configure embeds absolute paths. Keep this directory at its final location.
             if work.exists():
                 shutil.rmtree(work)
-            compile_runtime(work, php, extensions, flags)
+            compile_runtime(work, php, extensions, flags, opcode)
             (work / ".complete").write_text(RUNTIME_ABI + "\n")
         marker = directory / "runtime.ready.new"
         marker.write_text(work.name + "\n")
@@ -151,15 +191,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, nargs="?", default=ROOT / "runtime.json")
     parser.add_argument("--target", choices=TARGETS)
+    parser.add_argument("--opcode", action="store_true", help="build the PHP 8.4.28 darwin/arm64 opcode prototype")
     parser.add_argument("--inside-builder", action="store_true", help=argparse.SUPPRESS)
     try:
         args = parser.parse_args()
         args.target = args.target or host_target()
         config = args.config.resolve()
+        if args.opcode and args.target != MAC_TARGET:
+            raise ValueError("opcode prototype requires darwin/arm64")
         if args.target == MAC_TARGET:
             check_native_host()
             os.environ["PACKER_TARGET"] = MAC_TARGET
-            build(config, MAC_TARGET)
+            build(config, MAC_TARGET, args.opcode)
         elif args.inside_builder:
             flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
             os.environ.update(CFLAGS=flags, CXXFLAGS=flags,

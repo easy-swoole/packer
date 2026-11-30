@@ -69,16 +69,25 @@ try {
     $files = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
     $key = random_bytes(32);
     $records = [];
-    foreach ($files as [$name, $path, $mode]) {
+    $opcode = isset($files[0][3]);
+    foreach ($files as $record) {
+        [$name, $path, $mode] = $record;
         $source = file_get_contents($path);
         if ($source === false) {
             throw new RuntimeException("cannot read $path");
         }
+        if ($opcode && hash('sha256', $source) !== $record[4]) {
+            throw new RuntimeException("source changed during opcode compilation: $name");
+        }
         // A fresh key per package and a distinct 96-bit counter per entry.
         $iv = pack('N3', 0, 0, count($records));
         $uri = 'app://bundle/' . $name;
-        $aad = "PACKER1/$mode/$uri";
-        $cipher = openssl_encrypt($source, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
+        $aad = ($opcode ? 'PACKER-OPCODE1' : 'PACKER1') . "/$mode/$uri";
+        $data = $opcode ? file_get_contents($record[3]) : $source;
+        if ($data === false || ($opcode && !str_starts_with($data, "OPCACHE\0"))) {
+            throw new RuntimeException("invalid opcode image for $name");
+        }
+        $cipher = openssl_encrypt($data, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag, $aad, 16);
         if ($cipher === false || strlen($tag) !== 16) {
             throw new RuntimeException("encryption failed for $name");
         }
@@ -88,7 +97,7 @@ try {
             'view' => $mode === 'PRIVATE' ? strlen($source) : base64_encode(renderDeclarations($source)),
         ];
     }
-    echo json_encode(['key' => bin2hex($key), 'files' => $records], JSON_THROW_ON_ERROR);
+    echo json_encode(['key' => bin2hex($key), 'files' => $records, 'opcode' => $opcode], JSON_THROW_ON_ERROR);
 } catch (Throwable $error) {
     fwrite(STDERR, 'packer: ' . ($name ?? 'protection') . ': ' . $error->getMessage() . PHP_EOL);
     exit(1);
