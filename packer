@@ -12,6 +12,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
+from precompile import compile_files
 from targets import MAC_TARGET, TARGETS, check_native_host, container, host_target, runtime_dir
 
 
@@ -94,6 +95,8 @@ def collect(source):
             rb"<\?(?:php\b|=)", source_file.read_bytes(), re.I
         ):
             protected[name] = policies[rule]
+    if policies and not protected:
+        raise ValueError("protect rules selected no files to protect")
     return entry, files, directories, roots, protected
 
 
@@ -102,35 +105,34 @@ def php_bytes(data):
     return f"base64_decode('{encoded}')"
 
 
-def seal_files(files, protected, compiler):
+def seal_files(files, protected, opcode_target, project):
     inputs = [[name, str(files[name]), mode] for name, mode in sorted(protected.items())]
-    with tempfile.TemporaryDirectory(prefix="packer-opcache-") as tmp:
-        if compiler:
-            cmd = [compiler, "-n", "-ddisplay_errors=stderr",
-                   "-dopcache.enable_cli=1", "-dopcache.file_cache_only=1",
-                   f"-dopcache.file_cache={tmp}", "-dopcache.file_update_protection=0",
-                   "-dopcache.validate_timestamps=0", "-dopcache.optimization_level=0",
-                   ROOT / "runtime/opcode/compile.php"]
-            for record in inputs:
-                name, path, _ = record
-                result = subprocess.run(cmd, input=json.dumps([name, path]).encode(),
-                                        stdout=subprocess.PIPE, check=True)
-                # PHP 8.4 appends the canonical script URI directly to the system ID.
-                caches = list(Path(tmp).glob("*app:"))
-                image = caches[0] / "bundle" / (name + ".bin") if len(caches) == 1 else None
-                if image is None or not image.is_file():
-                    raise ValueError(f"OPcache did not compile {name}")
-                record.extend([str(image), result.stdout.decode("ascii").strip()])
+    pinned_runtime = None
+    with tempfile.TemporaryDirectory(prefix="packer-images-") as tmp:
+        if opcode_target:
+            output = Path(tmp).resolve()
+            if opcode_target == MAC_TARGET:
+                pinned_runtime, digests = compile_files(inputs, opcode_target, output)
+            else:
+                cmd = container(opcode_target, ["python3", ROOT / "runtime/precompile.py", "/packer-output"],
+                                mounts=[project], opcode_output=output)
+                result = subprocess.run(cmd, input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
+                pinned_runtime, digests = json.loads(result.stdout)
+            if len(digests) != len(inputs):
+                raise ValueError("incomplete opcode compiler output")
+            for index, record in enumerate(inputs):
+                record.extend([str(output / f"{index}.bin"), digests[index]])
         result = subprocess.run(["php", ROOT / "runtime/protection/seal.php"],
                                 input=json.dumps(inputs).encode(), stdout=subprocess.PIPE, check=True)
-        return json.loads(result.stdout)
+        return json.loads(result.stdout), pinned_runtime
 
 
-def write_payload(output, entry, files, directories, roots, protected, compiler=None):
+def write_payload(output, entry, files, directories, roots, protected, opcode_target, project):
     sealed = None
+    pinned_runtime = None
     views = {}
     if protected:
-        sealed = seal_files(files, protected, compiler)
+        sealed, pinned_runtime = seal_files(files, protected, opcode_target, project)
         views = {record["name"]: record.pop("view") for record in sealed["files"]}
 
     # Keep the bootstrap separate from user code. require preserves PHP file semantics.
@@ -171,63 +173,56 @@ def write_payload(output, entry, files, directories, roots, protected, compiler=
     output.write(b"\0")
     if sealed:
         output.write(json.dumps(sealed, separators=(",", ":")).encode())
+    return pinned_runtime
 
 
-def pack(source, target, opcode=False):
-    compiler = None
+def pack(source, target, opcode=None):
+    entry, files, directories, roots, protected = collect(source)
+    if opcode is None:
+        opcode = bool(protected)
+    if opcode and not protected:
+        raise ValueError("--opcode requires a manifest with protected PHP files")
     linker = ROOT / "runtime/link-payload"
-    if opcode and target != MAC_TARGET:
-        raise ValueError("--opcode currently supports darwin/arm64 only")
     if target == MAC_TARGET:
         check_native_host()
-        try:
-            runtime = runtime_dir(target)
-        except ValueError as error:
-            if opcode:
-                raise ValueError("missing opcode runtime; run make OPCODE=1") from error
-            raise
+        runtime_dir(target)
         cmd = [sys.executable, linker]
-        if opcode:
-            compiler = runtime / "opcode-php"
-            if not compiler.is_file():
-                raise ValueError("missing matching opcode compiler; run make OPCODE=1")
-            cmd.append(runtime)  # Pin the linker to the same build as the compiler.
     else:
         cmd = container(target, ["python3", linker])
     if sys.stdout.isatty():
         raise ValueError("redirect stdout to the output executable")
-    entry, files, directories, roots, protected = collect(source)
-    if opcode and not protected:
-        raise ValueError("--opcode requires a manifest with protected PHP files")
     with tempfile.TemporaryFile() as payload:
-        write_payload(payload, entry, files, directories, roots, protected, compiler)
+        runtime = write_payload(payload, entry, files, directories, roots, protected,
+                                target if opcode else None, source.parent)
+        if runtime:
+            cmd.append(runtime)  # Link the exact build selected by the target compiler.
         payload.seek(0)
         subprocess.run(cmd, stdin=payload, check=True,
                        env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="将 PHP 脚本或项目打包成可执行文件，输出到标准输出。",
-        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode] source",
+        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode | --no-opcode] source",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="编译配置：在工具目录执行 make init 生成 runtime.json。\n\n"
                "示例\n  ./packer init\n  ./packer index.php > app\n"
                "  ./packer --target=linux/amd64 packer.json > app\n  chmod +x app && ./app",
     )
     parser.add_argument("source", nargs="?", help="init 在当前目录创建 packer.json，也可直接指定 PHP 文件或打包清单")
-    parser.add_argument("--opcode", action="store_true", help="实验模式：预编译受保护 PHP 文件（darwin/arm64）")
+    parser.add_argument("--opcode", action=argparse.BooleanOptionalAction, default=None,
+                        help="配置 protect 时默认预编译（PHP 8.4.28）；--no-opcode 使用源码加密")
     parser.add_argument("--target", choices=TARGETS, help="默认使用本机平台，其他目标可用 make TARGET=平台/架构 构建")
     try:
         args = parser.parse_args()
         if args.source is None:
-            if args.target or args.opcode:
+            if args.target or args.opcode is not None:
                 parser.error("请指定要打包的 PHP 文件或清单")
             parser.print_help()
         elif args.source == "init":
-            if args.target or args.opcode:
-                parser.error("--target 和 --opcode 仅用于打包")
+            if args.target or args.opcode is not None:
+                parser.error("目标和 opcode 选项仅用于打包")
             try:
                 with Path("packer.json").open("x", encoding="utf-8") as manifest:
                     json.dump({"entry": "index.php", "include": ["index.php"]}, manifest, indent=2)

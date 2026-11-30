@@ -1,0 +1,46 @@
+--- a/ext/opcache/zend_file_cache.c
++++ b/ext/opcache/zend_file_cache.c
+@@ -1806,19 +1806,17 @@
+ 	zend_file_cache_unserialize_early_bindings(script, buf);
+ }
+ 
++static zend_persistent_script *zend_file_cache_install_image(zend_string *full_path, char *filename,
++        zend_file_cache_metainfo info, void *mem, void *checkpoint);
++
+ zend_persistent_script *zend_file_cache_script_load(zend_file_handle *file_handle)
+ {
+ 	zend_string *full_path = file_handle->opened_path;
+ 	int fd;
+ 	char *filename;
+-	zend_persistent_script *script;
+ 	zend_file_cache_metainfo info;
+-	zend_accel_hash_entry *bucket;
+-	void *mem, *checkpoint, *buf;
+-	bool cache_it = true;
++	void *mem, *checkpoint;
+ 	unsigned int actual_checksum;
+-	bool ok;
+-	size_t orig_map_ptr_last = 0;
+ 
+ 	if (!full_path) {
+ 		return NULL;
+@@ -1908,6 +1906,19 @@
+ 		efree(filename);
+ 		return NULL;
+ 	}
++
++	return zend_file_cache_install_image(full_path, filename, info, mem, checkpoint);
++}
++
++static zend_persistent_script *zend_file_cache_install_image(zend_string *full_path, char *filename,
++        zend_file_cache_metainfo info, void *mem, void *checkpoint)
++{
++	zend_persistent_script *script;
++	zend_accel_hash_entry *bucket;
++	void *buf;
++	bool cache_it = true;
++	bool ok;
++	size_t orig_map_ptr_last = 0;
+ 
+ 	if (!file_cache_only &&
+ 	    !ZCSG(restart_in_progress) &&

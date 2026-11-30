@@ -71,7 +71,7 @@ def fingerprint(php, extensions, flags, opcode):
     for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc"]:
         digest.update(path.read_bytes())
     if opcode:
-        for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk"]:
+        for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk", ROOT / "runtime/opcode/file-cache.patch"]:
             digest.update(path.read_bytes())
     for name, root in [("php-src", php), *sorted(extensions.items())]:
         digest.update(os.fsencode(root))
@@ -103,6 +103,7 @@ def prepare_opcode_sources(work):
     stream_check = '(file_cache_only && zend_string_starts_with_literal(filename, "app://bundle/")) ||'
     accelerator.write_text(source.replace(anchor, stream_check + "\n\t       " + anchor)
                            + (ROOT / "runtime/opcode/activate.inc").read_text())
+    subprocess.run(["patch", "-p1", "-i", ROOT / "runtime/opcode/file-cache.patch"], cwd=work, check=True)
     with (work / "ext/opcache/zend_file_cache.c").open("a") as target:
         target.write((ROOT / "runtime/opcode/restore.inc").read_text())
 
@@ -162,11 +163,11 @@ def compile_runtime(work, php, extensions, flags, opcode):
         subprocess.run([probe / "app"], check=True)
 
 
-def build(config, target, opcode=False):
+def build(config, target, opcode):
     php, extensions, flags = settings(config)
     if opcode:
-        if target != MAC_TARGET or "#define PHP_VERSION_ID 80428" not in (php / "main/php_version.h").read_text().splitlines():
-            raise ValueError("opcode prototype requires PHP 8.4.28 on darwin/arm64")
+        if "#define PHP_VERSION_ID 80428" not in (php / "main/php_version.h").read_text().splitlines():
+            raise ValueError("opcode requires PHP 8.4.28; use make OPCODE=0 for a different PHP version")
         flags += ["--enable-opcache", "--disable-opcache-jit"]
     directory = cache_dir(target)
     directory.mkdir(exist_ok=True, parents=True)
@@ -191,14 +192,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, nargs="?", default=ROOT / "runtime.json")
     parser.add_argument("--target", choices=TARGETS)
-    parser.add_argument("--opcode", action="store_true", help="build the PHP 8.4.28 darwin/arm64 opcode prototype")
+    parser.add_argument("--opcode", action=argparse.BooleanOptionalAction, default=True, help="build the matching PHP 8.4.28 opcode compiler (default)")
     parser.add_argument("--inside-builder", action="store_true", help=argparse.SUPPRESS)
     try:
         args = parser.parse_args()
         args.target = args.target or host_target()
         config = args.config.resolve()
-        if args.opcode and args.target != MAC_TARGET:
-            raise ValueError("opcode prototype requires darwin/arm64")
         if args.target == MAC_TARGET:
             check_native_host()
             os.environ["PACKER_TARGET"] = MAC_TARGET
@@ -207,11 +206,12 @@ if __name__ == "__main__":
             flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
             os.environ.update(CFLAGS=flags, CXXFLAGS=flags,
                               PKG_CONFIG="pkg-config --static")
-            build(config, args.target)
+            build(config, args.target, args.opcode)
         else:
             php, extensions, _ = settings(config)
             prepare_toolchain(args.target)
-            subprocess.run(container(args.target, ["python3", ROOT / "build-runtime", "--inside-builder", "--target", args.target, config],
+            subprocess.run(container(args.target, ["python3", ROOT / "build-runtime", "--inside-builder",
+                                                    "--opcode" if args.opcode else "--no-opcode", "--target", args.target, config],
                                      [config, php, *extensions.values()], writing=True), check=True)
         if not args.inside_builder:
             print(f"Built runtime for {args.target}")

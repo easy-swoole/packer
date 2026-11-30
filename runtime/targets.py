@@ -68,7 +68,7 @@ def prepare_toolchain(target):
                        stdin=recipe, check=True)
 
 
-def container(target, args, mounts=(), writing=False):
+def container(target, args, mounts=(), writing=False, opcode_output=None):
     image = image_name(target)
     arch = target.split("/")[1]
     volume = f"php-packer-{arch}-" + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
@@ -83,6 +83,8 @@ def container(target, args, mounts=(), writing=False):
            "-v", f"{volume}:{CACHE}" + ("" if writing else ":ro")]
     for path in sorted({ROOT, *(p for p in mounts if not p.is_relative_to(ROOT))}):
         cmd.extend(["-v", f"{path}:{path}:ro"])
+    if opcode_output is not None:
+        cmd.extend(["-v", f"{opcode_output}:/packer-output:rw"])
     if writing:
         image_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True)
         cmd.extend(["-e", "PACKER_IMAGE_ID=" + image_id.strip()])

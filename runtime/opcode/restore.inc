@@ -18,14 +18,24 @@ zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *ima
         goto invalid;
     }
 
+    void *checkpoint = zend_arena_checkpoint(CG(arena));
+    /* Match the file-cache loader's alignment for SSE2/AVX builds. */
+#if defined(__AVX__) || defined(__SSE2__)
+    void *storage = zend_arena_alloc(&CG(arena), size + 63);
+    void *buf = (void *)(((uintptr_t)storage + 63) & ~(uintptr_t)63);
+#else
     void *buf = zend_arena_alloc(&CG(arena), size);
+#endif
     memcpy(buf, payload, size);
-    zend_persistent_script *script = (zend_persistent_script *)((char *)buf + header.script_offset);
-    script->corrupted = true; /* restore into request memory, as in OPcache's file loader */
-    ZCG(mem) = (char *)buf + header.mem_size;
-    zend_file_cache_unserialize(script, buf);
-    script->corrupted = false;
-    if (!zend_string_equals(uri, script->script.filename)) {
+    /* The same OPcache installer used by filesystem cache hits owns the filename
+     * and handles relocation, locking, immutable scripts and forked workers. */
+    HANDLE_BLOCK_INTERRUPTIONS();
+    SHM_UNPROTECT();
+    zend_persistent_script *script = zend_file_cache_install_image(uri, estrdup(ZSTR_VAL(uri)),
+                                                                  header, buf, checkpoint);
+    SHM_PROTECT();
+    HANDLE_UNBLOCK_INTERRUPTIONS();
+    if (!script || !zend_string_equals(uri, script->script.filename)) {
         goto invalid;
     }
     extern zend_op_array *packer_activate_script(zend_persistent_script *);

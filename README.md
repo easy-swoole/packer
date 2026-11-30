@@ -17,11 +17,13 @@ PHP packer 是一个从源码构建的 PHP CLI 应用打包工具。你选定 PH
 | 构建运行时 | Make、Python 3、php-src、Autoconf、C/C++ 工具链 | `make` 调用 `build-runtime`，把 PHP 和外部扩展源码复制到构建目录，运行 `buildconf`（按需）和 `configure`，编译并缓存指定平台的 PHP CLI 与扩展目标文件。 |
 | 打包应用 | Python 3、汇编 `.incbin`、原生链接器 | `packer` 按脚本或清单收录文件，把启动代码和应用数据嵌入目标文件，再与 C 启动器、已有运行时链接。macOS 生成 Mach-O，Linux 在 Docker 的 Alpine/musl 工具链中生成静态 ELF。 |
 | 执行入口 | C 启动器、PHP CLI、PHP stream wrapper | 启动器调用内嵌的 PHP CLI，注册只读的 `app://bundle/`，通过 `require` 执行入口并传入命令行参数。包内 PHP 文件在内存中加载。 |
-| 可选的源码保护 | OpenSSL AES-256-GCM、Zend 编译回调、nikic/php-parser | 打包时加密选中的文件，执行时在内存中解密并交给 Zend 编译。需要供扫描器读取的声明由 PHP 解析器在打包时生成。 |
+| 可选的源码保护 | OPcache、OpenSSL AES-256-GCM、nikic/php-parser | 默认用目标运行时预编译受保护的文件，加密编译结果。执行时在内存中恢复 opcode，交给 Zend VM。需要供扫描器读取的声明由 PHP 解析器在打包时生成。 |
 
 工具直接使用 php-src 的 CLI，不依赖 phpmicro。`make` 准备的是**可供链接的运行时**，最终交付给用户的应用二进制由 `packer` 生成。
 
-**只有在MacOS 生成 Linux 版应用时，构建机才需要 Docker。** 在 Apple Silicon Mac 上为本机编译和打包，全程使用本机工具链。交付后，macOS 和 Linux 目标机都可以直接运行产物，无需安装 Docker。
+**构建和打包 Linux 目标需要 Docker。** 在 Apple Silicon Mac 上生成 macOS 应用时，全程使用本机工具链。交付后，macOS 和 Linux 目标机都可以直接运行产物，无需安装 Docker。
+
+普通 `make` 会同时构建该目标的 opcode 编译器（当前适配 PHP 8.4.28）。只需要传统运行时或使用其他 PHP 版本时，可以指定 `make OPCODE=0`。
 
 ## 构建打包环境
 
@@ -212,9 +214,10 @@ composer install -d runtime/protection --no-dev
 }
 ```
 
-**打包并验证。** 在工具目录执行。示例控制器使用 PHP 8.4 的属性钩子，可以直接使用前面配置的 PHP 8.4.28 本机运行时。
+**打包并验证。** 以下命令在 Apple Silicon Mac 的工具目录执行。清单含有保护规则，先用 PHP 8.4.28 源码准备支持 opcode 的运行时。
 
 ```sh
+make
 mkdir -p dist
 ./packer tests/protection/packer.json > dist/protection-probe && chmod +x dist/protection-probe
 ./dist/protection-probe
@@ -233,22 +236,18 @@ mkdir -p dist
 
 每次生成保护包时都会生成独立的 AES-256-GCM 密钥，各文件使用不同的 nonce。密钥和解密逻辑随二进制分发，这能阻止通过普通文件读取接口直接取出实现。拥有二进制和进程控制权的人仍可以分析或调试程序。
 
-### 实验选项：预编译受保护的 PHP 文件
+### 保护文件的默认编译方式
 
-在 Apple Silicon Mac 上，使用 PHP 8.4.28 源码可为现有保护规则启用 opcode 模式。在工具目录执行以下命令。首次使用声明视图时先按上文安装解析器。
+清单有非空 `protect` 规则时，`./packer packer.json` 默认预编译命中的文件，加密结果后嵌入应用。其他文件仍按普通方式收录。省略 `protect`、使用 `"protect": {}` 或直接打包单个 PHP 脚本时，使用普通打包。`--opcode` 可显式要求预编译，此时必须有受保护的文件。预编译失败时打包会报错退出；切换为源码加密需要显式传入 `--no-opcode`。
 
-```sh
-make OPCODE=1
-mkdir -p dist
-./packer --opcode tests/protection/packer.json > dist/order-opcode && chmod +x dist/order-opcode
-./dist/order-opcode
-# 预期输出 protection OK
-```
+| 情况 | 打包行为 |
+| --- | --- |
+| PHP 8.4.28，`darwin/arm64`、`linux/amd64` 或 `linux/arm64` | 用 `make TARGET=平台/架构` 准备运行时，再用 `./packer --target=平台/架构 packer.json > app` 打包。同一目标的编译器和链接器使用同一个运行时构建。 |
+| 当前目标尚未构建，或上一次用 `OPCODE=0` 构建 | 按错误提示为目标重新执行 `make`。Linux 的编译器在目标架构的 Docker 容器中运行。 |
+| 其他 PHP 版本 | 当前 opcode 加载器只适配 PHP 8.4.28。可用 `make OPCODE=0 TARGET=平台/架构` 构建，再显式使用 `./packer --no-opcode --target=平台/架构 packer.json > app` 做源码加密。 |
 
-`make OPCODE=1` 构建匹配的编译器并将 OPcache 链接进本机运行时。`--opcode` 在打包时用该编译器逐个处理受保护的文件，以包内 URI 作为文件名，再加密编译结果。执行时加载器在内存中校验、恢复脚本，并由标准 Zend VM 执行。普通文件仍按原有方式收录。`PRIVATE` 的文件读取限制和 `DECLARATIONS` 的可读声明保持相同。该选项需要包含 `protect` 规则的项目清单。
+`--no-opcode` 仍执行 `PRIVATE` 和 `DECLARATIONS` 的保护规则，运行时会解密 PHP 文本并编译。默认的 opcode 路径则直接恢复编译结果，其中包含字面量和反射元数据。两种路径都允许分析业务逻辑。
 
-此原型限定 `darwin/arm64` 和 PHP 8.4.28。编译产物包含 opcode、执行所需的字面量及反射元数据，仍然可以分析业务逻辑。未指定 `--opcode` 时沿用原有的源码保护格式。
-
-运行 `python3 tests/opcode.py` 可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描与方法执行。
+运行 `python3 tests/opcode.py`（Linux 目标加 `--target=linux/amd64` 或 `--target=linux/arm64`）可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描、方法执行和反复 `include` 的内存占用。
 
 **可选的二次开发。** 开源版使用标准 Zend opcode。若需要进一步提高逆向分析成本，可以在自己的分支中对受保护方法做 opcode 指令插花，或定制 Zend VM。Hook 已有指令时要考虑同一进程中其他 PHP 代码的执行开销。新增私有指令时需要让编译器生成该指令，并由配套的 VM 实现其语义。采用私有指令的发行版应校验包与运行时的指令版本，并测试业务行为和性能。
