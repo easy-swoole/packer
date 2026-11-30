@@ -1,0 +1,234 @@
+# PHP packer
+
+PHP packer 是一个从源码构建的 PHP CLI 应用打包工具。你选定 PHP 版本和扩展，把它们和应用入口一起发布成一个可执行文件。比如交付一个 Swoole 服务后，使用者执行 `./server server start 9501` 就能启动服务，目标机无需另装 PHP 或 Swoole。
+
+
+
+## 它解决什么问题
+
+- **固定部署环境。** PHP 版本、扩展和编译选项在构建时确定。在 Apple Silicon Mac 上开发时，可以用同一份业务代码分别生成 macOS 开发版和适用于 CentOS Stream 的 Linux 静态可执行文件。
+- **让多个应用复用一次编译。** 同一目标平台上的项目可以共用一套 PHP 运行时。修改业务代码只需重新打包，变更 PHP 或扩展才需要重新构建运行时。
+- **控制交付内容。** 可以把业务代码和 Composer 依赖一起内嵌，也可以把配置、静态资源和日志留在磁盘。需要保护源码时，可按目录加密，并为依赖注解扫描的控制器保留可读声明。
+
+## 技术栈和实现原理
+
+| 阶段 | 使用的技术 | 实际做了什么 |
+| --- | --- | --- |
+| 构建运行时 | Make、Python 3、php-src、Autoconf、C/C++ 工具链 | `make` 调用 `build-runtime`，把 PHP 和外部扩展源码复制到构建目录，运行 `buildconf`（按需）和 `configure`，编译并缓存指定平台的 PHP CLI 与扩展目标文件。 |
+| 打包应用 | Python 3、汇编 `.incbin`、原生链接器 | `packer` 按脚本或清单收录文件，把启动代码和应用数据嵌入目标文件，再与 C 启动器、已有运行时链接。macOS 生成 Mach-O，Linux 在 Docker 的 Alpine/musl 工具链中生成静态 ELF。 |
+| 执行入口 | C 启动器、PHP CLI、PHP stream wrapper | 启动器调用内嵌的 PHP CLI，注册只读的 `app://bundle/`，通过 `require` 执行入口并传入命令行参数。包内 PHP 文件在内存中加载。 |
+| 可选的源码保护 | OpenSSL AES-256-GCM、Zend 编译回调、nikic/php-parser | 打包时加密选中的文件，执行时在内存中解密并交给 Zend 编译。需要供扫描器读取的声明由 PHP 解析器在打包时生成。 |
+
+工具直接使用 php-src 的 CLI，不依赖 phpmicro。`make` 准备的是**可供链接的运行时**，最终交付给用户的应用二进制由 `packer` 生成。
+
+**只有在MacOS 生成 Linux 版应用时，构建机才需要 Docker。** 在 Apple Silicon Mac 上为本机编译和打包，全程使用本机工具链。交付后，macOS 和 Linux 目标机都可以直接运行产物，无需安装 Docker。
+
+## 构建打包环境
+
+以下操作都在包含 `Makefile` 和 `packer` 的工具目录中执行。首次使用按顺序准备工具、放置源码、生成配置，再为部署目标编译运行时。
+
+### 1. 准备构建工具和系统依赖
+
+构建机需要 Python 3.9+ 和 make。按目标平台准备对应工具链。
+
+| 构建目标 | 系统依赖放在哪里 |
+| --- | --- |
+| Apple Silicon macOS | 在 Mac 上安装 Xcode Command Line Tools、autoconf、pkg-config 和扩展需要的开发库。默认示例涉及 OpenSSL、libpng 和 zlib。头文件和库需要能被本机编译器、pkg-config 找到。 |
+| Linux amd64 / arm64 | 在 Mac 上启动支持对应架构的 Docker Desktop。Linux 编译器、开发包和静态库由 `runtime/Dockerfile` 安装在镜像里。新增扩展依赖其他系统库时，把相应开发包和静态库加到该文件，再执行目标平台的构建命令。首次准备镜像需要联网。 |
+
+### 2. 放置 PHP 源码、扩展源码和应用依赖
+
+下载选定版本的**源码包**，解压到工具目录的 `sources/`。PHP 和每个外部扩展各占一个子目录。以下用当前模板的 PHP 8.4.28 和 Swoole 6.3.0 举例。下载入口见 [PHP 官方发行页](https://www.php.net/releases/) 和 [Swoole 官方发行页](https://github.com/swoole/swoole-src/releases)。
+
+```text
+pack/
+├── Makefile
+├── build-runtime                # make 调用的编译工具
+├── packer                       # 应用打包命令
+├── sources/
+│   ├── php-8.4.28/
+│   │   ├── sapi/cli/php_cli.c
+│   │   └── ext/gd/              # PHP 自带扩展
+│   └── swoole-6.3.0/
+│       └── config.m4            # Swoole 源码根目录的标志文件
+├── runtime/
+│   ├── runtime.example.json     # make init 使用的模板
+│   └── …                        # 启动器、链接工具、Linux 工具链和保护模块
+├── runtime.json                 # make init 生成
+├── examples/swoole/server.php   # 可直接打包的服务示例
+└── tests/
+```
+
+**检查解压层级。** 在 `pack/` 运行以下命令，应能看到两个文件。如果解压出的目录名是 `swoole-src-6.3.0`，可以保留原名，然后把 `runtime.json` 的 `source` 改成实际目录。构建器会把外部扩展复制到 PHP 工作副本的 `ext/`，原始源码可以供多个目标复用。
+
+```sh
+ls sources/php-8.4.28/sapi/cli/php_cli.c
+ls sources/swoole-6.3.0/config.m4
+```
+
+这几类依赖在不同阶段使用。**PHP 自带扩展**（如 GD）已在 `sources/php-8.4.28/ext/`。**外部 PHP 扩展**（如 Swoole）各自在 `sources/` 下保留独立源码目录。**Composer 包**属于业务应用，在应用根目录用 `composer install` 安装到该项目的 `vendor/`，到打包阶段再决定内嵌或外置。
+
+### 3. 生成运行时配置
+
+在工具目录执行以下命令。`PACKER` 保存打包工具的绝对路径，方便后面切换到应用目录使用。
+
+```sh
+PACKER="$PWD/packer"
+make init                           # 首次生成 runtime.json
+```
+
+如果已有 `runtime.json`，直接编辑即可。下面是模板的默认配置。
+
+```json
+{
+  "php": "sources/php-8.4.28",
+  "configure": ["--enable-swoole", "--enable-gd"],
+  "extensions": {
+    "swoole": {
+      "source": "sources/swoole-6.3.0",
+      "configure": ["--disable-brotli"]
+    }
+  }
+}
+```
+
+- `php` 和扩展的 `source` 都相对于 **这份 runtime.json 所在的目录**，也接受绝对路径。
+- 顶层 `configure` 决定 PHP 启用哪些功能。比如 GD 随 php-src 提供，在这里写 `--enable-gd` 即可。构建器从 `--disable-all` 起步，应用依赖的可选扩展需要显式启用。
+- Swoole 等外部扩展另在 `extensions` 登记源码。示例在顶层启用 Swoole，在 `extensions.swoole.configure` 里关闭 Brotli。每个数组元素是一个参数，它们最终传给同一次 PHP `configure`。扩展需要的系统库也要在目标工具链中准备好。
+
+### 4. 为目标平台编译运行时
+
+在 Mac 上开发时，运行 `make` 即可准备本机环境。向 CentOS Stream 发布前，先在服务器上用 `uname -m` 确认架构，再在构建机上选择对应目标。
+
+| 目标 | 在工具目录编译运行时 | 打包时选择 |
+| --- | --- | --- |
+| 本机 Apple Silicon Mac | `make` 或 `make TARGET=darwin/arm64` | 省略目标或 `--target=darwin/arm64` |
+| CentOS Stream，`uname -m` 为 `x86_64` | `make TARGET=linux/amd64` | `--target=linux/amd64` |
+| CentOS Stream，`uname -m` 为 `aarch64` | `make TARGET=linux/arm64` | `--target=linux/arm64` |
+
+看到 `Built runtime for <目标>` 表示运行时已就绪。macOS 缓存位于 `.build/darwin-arm64/`，Linux 缓存位于对应架构的 Docker 卷。每个目标使用最近一次成功构建选中的配置。更换 PHP、扩展或编译参数后，为相应目标重新执行 `make`。只修改应用代码或保护规则时，重新运行 `packer` 即可。
+
+需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。
+
+## 示例一：打包并部署 Swoole HTTP 服务
+
+在工具目录执行。先按上表完成所需目标的构建，示例要求运行时已启用 Swoole。
+
+```sh
+mkdir -p dist
+./packer examples/swoole/server.php > dist/server && chmod +x dist/server
+./dist/server server start 9501
+```
+
+服务监听本机回环地址。在另一个终端执行 `curl http://127.0.0.1:9501/`，响应会给出实际运行的 PHP 和 Swoole 版本。命令行参数会传给 PHP 入口。
+
+为 x86_64 CentOS Stream 发布时，先在 Mac 上启动 Docker，再在工具目录执行以下两步。`make` 在容器中编译并缓存 Linux 运行时，`packer` 在容器中把应用与该运行时链接成最终文件。即使运行时已经缓存，每次为 Linux 打包仍需要 Docker。
+
+```sh
+make TARGET=linux/amd64          # 首次构建或更改运行时配置后执行
+mkdir -p dist
+./packer --target=linux/amd64 examples/swoole/server.php > dist/server-linux-amd64 && chmod +x dist/server-linux-amd64
+file dist/server-linux-amd64
+```
+
+把 `dist/server-linux-amd64` 复制到服务器，执行 `chmod +x server-linux-amd64 && ./server-linux-amd64 server start 9501`。服务器无需安装 Docker。Linux 产物静态链接 PHP、扩展及所需库，打包器会检查 ELF 架构、动态解释器和共享库依赖。应用需要的外部配置、证书和数据仍由部署方提供。macOS 产物使用系统库，可以用 `otool -L` 查看依赖。
+
+### 从单脚本扩展到 Composer 项目
+
+单脚本模式只收录指定文件。入口还要加载其他 PHP 文件、Composer 依赖或资源时，在**应用根目录**创建清单。以下命令沿用构建环境时设置的 `PACKER`。
+
+```sh
+cd /path/to/my-project              # 换成实际应用目录
+"$PACKER" init                      # 在当前目录创建 packer.json
+```
+
+假设入口是 `bin/console`，业务代码在 `src/`，需要内嵌 Composer 依赖，可以将清单改为如下内容。
+
+```json
+{
+  "entry": "bin/console",
+  "include": ["bin/console", "src", "vendor"],
+  "exclude": ["src/local.php"]
+}
+```
+
+先准备好项目的 `vendor/`，再从应用目录打包。如果工具提示目标运行时缺失，回到工具目录运行对应的 `make TARGET=...`。
+
+```sh
+mkdir -p dist
+"$PACKER" packer.json > dist/myapp && chmod +x dist/myapp
+./dist/myapp
+```
+
+#### 路径和文件收录
+
+| 场景 | 实际行为 |
+| --- | --- |
+| 入口和收录范围 | `entry`、`include`、`exclude`、`protect` 的路径都相对于 **packer.json 所在目录**。入口必须出现在最终收录结果中。 |
+| 目录和排除规则 | 收录目录会递归包含隐藏文件。按字面路径排除单个文件或整棵目录。通配符不会展开，收录路径不接受绝对路径、`..` 或符号链接。 |
+| 可执行文件的输出位置 | 二进制写入标准输出。把输出放在收录范围外，且与输入文件使用不同路径。Shell 会在打包器启动前创建或截断 `>` 后的文件。若收录 `.`，应显式排除 `dist`、日志、缓存和其他本地文件。 |
+| 包内文件 | 包根是只读的 `app://bundle`。包内 `App/Order.php` 的 `__FILE__` 是 `app://bundle/App/Order.php`，`__DIR__` 是 `app://bundle/App`。可用 `require __DIR__ . '/Helper.php'` 加载相邻文件。 |
+| 包外读写 | 可执行文件所在磁盘目录是 `dirname(PHP_BINARY)`。外置资源从这里拼接路径。日志、PID、缓存和上传文件写到可写的磁盘目录，守护进程也可以使用同一绝对路径。 |
+
+包内 `realpath()` 对照收录清单解析，文件缺失或路径越过包根时返回 `false`。例如外置了 `public/logo.png`，读取时使用 `file_get_contents(dirname(PHP_BINARY) . '/public/logo.png')`。访问 `app://bundle/public/logo.png` 只会查包内。需要优先包内、其次磁盘时，由应用入口或框架明确实现回退。
+
+#### EasySwoole 的目录约定
+
+对支持双根目录的 EasySwoole 3.x-dev 入口，可以直接把 `easyswoole.php` 设为入口。下面的例子收录入口和 `App/`，把 Composer 依赖放在磁盘。
+
+```json
+{
+  "entry": "easyswoole.php",
+  "include": ["easyswoole.php", "App"],
+  "root_constants": {
+    "EASYSWOOLE_ROOT": "BUNDLE",
+    "RUNNING_ROOT": "BINARY_DIR"
+  }
+}
+```
+
+部署时，把 `vendor/`、`EasySwooleEvent.php`、所选模式的 `dev.php` 或 `produce.php` 以及应用依赖的外部文件放在**可执行文件旁边**。例如产物是 `dist/myapp`，外置依赖就是 `dist/vendor/`。框架从 `EASYSWOOLE_ROOT` 加载包内应用，日志和临时文件使用 `RUNNING_ROOT` 下的可写目录。全量内嵌时，将依赖、事件文件、配置及其他只读资源加入 `include`。
+
+## 示例二：保护订单控制器的源码，同时保留注解
+
+仓库的 `tests/protection/` 是一个完整的小应用。`App/Controllers/Order.php` 包含订单方法及其路由注解，`App/value.php` 是只需执行的内部文件。目标是让订单方法照常运行、文档工具能读取控制器声明，同时隐藏这两个文件的实现。
+
+**准备打包依赖。** 打包机需要带 OpenSSL 扩展的 PHP CLI，目标链接环境需要 libcrypto 头文件和静态库。此示例还会生成声明文本，在工具目录安装它使用的解析器。
+
+```sh
+composer install -d runtime/protection --no-dev
+```
+
+**设置应用清单。** 示例已提供 `tests/protection/packer.json`，内容如下。应用自己的保护规则也写在 `packer.json`，路径相对于该清单。
+
+```json
+{
+  "entry": "entry.php",
+  "include": ["entry.php", "App", "inspect.php"],
+  "protect": {
+    "App": "PRIVATE",
+    "App/Controllers": "DECLARATIONS"
+  }
+}
+```
+
+**打包并验证。** 在工具目录执行。示例控制器使用 PHP 8.4 的属性钩子，可以直接使用前面配置的 PHP 8.4.28 本机运行时。
+
+```sh
+mkdir -p dist
+./packer tests/protection/packer.json > dist/protection-probe && chmod +x dist/protection-probe
+./dist/protection-probe
+# 预期输出 protection OK
+```
+
+入口会执行 `Order::price()`，并检查以下读取行为。
+
+| 读取对象 | 执行时 | 用 `file_get_contents()` 读取时 |
+| --- | --- | --- |
+| `App/value.php` → `PRIVATE` | `require` 执行原实现 | 返回 `false`，目录扫描仍可看到文件名 |
+| `App/Controllers/Order.php` → `DECLARATIONS` | 订单方法执行原实现，类和方法可反射 | 可读到 `price(int $quantity = 2): int`、PHPDoc 和路由 Attribute，方法体已移除 |
+| `entry.php` → 未配置保护 | 正常执行 | 可读取原文件，默认的 Base64 内嵌可以还原 |
+
+**应用到自己的项目。** 如果注解工具通过反射读取已加载类的元数据，可以使用 `PRIVATE`。如果工具通过文件流扫描控制器或模型，给对应目录配置 `DECLARATIONS`。更具体的路径优先。目录规则处理 `.php`、`.inc`、`.phtml` 及含 PHP 开始标记的文件，其他资源正常读取。声明视图会公开签名、PHPDoc、Attributes、常量和属性默认值。依赖方法体、原始行号或动态声明的工具，需要用项目实际的扫描命令验证。
+
+每次生成保护包时都会生成独立的 AES-256-GCM 密钥，各文件使用不同的 nonce。密钥和解密逻辑随二进制分发，这能阻止通过普通文件读取接口直接取出实现。拥有二进制和进程控制权的人仍可以分析或调试程序。

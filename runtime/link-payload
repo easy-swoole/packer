@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+import base64
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from targets import MAC_TARGET, ROOT, runtime_dir, verify_executable
+
+
+def c_string(s):
+    return '"' + ''.join(f'\\{b:03o}' for b in s.encode()) + '"'
+
+
+def extract_bootstrap(source, output):
+    while chunk := source.read(65536):
+        public, delimiter, rest = chunk.partition(b"\x00")
+        output.write(public)
+        if delimiter:
+            output.write(delimiter)
+            return rest + source.read()
+    raise ValueError("missing bootstrap terminator")
+
+
+def protected_index(work, archive):
+    key = bytes.fromhex(archive["key"])
+    if len(key) != 32:
+        raise ValueError("invalid package key")
+    declarations = ["static const unsigned char package_key[32] = {" +
+                    ", ".join(map(str, key)) + "};",
+                    "static const struct protected_file protected_files[] = {"]
+    with (work / "ciphertext").open("wb") as data:
+        for item in sorted(archive["files"], key=lambda f: f["name"]):
+            raw = base64.b64decode(item["sealed"], validate=True)
+            length = len(raw) - 28
+            if not 0 <= length <= 0x7fffffff:
+                raise ValueError("unsupported protected file size")
+            uri = "app://bundle/" + item["name"]
+            aad = "PACKER1/" + item["mode"] + "/" + uri
+            declarations.append(f"    {{{c_string(uri)}, {c_string(aad)}, {data.tell()}, {length}}},")
+            data.write(raw)
+    declarations.append("};")
+    (work / "protected-index.inc").write_text("\n".join(declarations))
+
+
+def link():
+    target = os.environ["PACKER_TARGET"]
+    runtime = runtime_dir(target)
+    with tempfile.TemporaryDirectory(prefix="packer-", dir="/tmp") as tmp:
+        work = Path(tmp)
+        with (work / "payload").open("wb") as public:
+            trailer = extract_bootstrap(sys.stdin.buffer, public)
+        symbols = [("packer_bootstrap", "payload")]
+        make = ["make", "-s", "-f", "Makefile", "-f", ROOT / "runtime/link.mk"]
+        objects = [work / "main.o", work / "payload.o"]
+        main_flags = []
+        if trailer:
+            protected_index(work, json.loads(trailer))
+            symbols.append(("packer_ciphertext", "ciphertext"))
+            main_flags.append("-DPACKER_PROTECTED")
+            make.extend(["-f", ROOT / "runtime/protection/link.mk", f"PACKER_WORK={work}",
+                         f"PACKER_LOADER={ROOT}/runtime/protection/loader.c"])
+            objects.append(work / "loader.o")
+        mac = target == MAC_TARGET
+        assembly = ".section __TEXT,__const\n" if mac else ".section .rodata\n"
+        for symbol, filename in symbols:
+            symbol = ("_" if mac else "") + symbol
+            assembly += f'.globl {symbol}\n{symbol}:\n.incbin "{filename}"\n'
+        if trailer:
+            end = ("_" if mac else "") + "packer_ciphertext_end"
+            assembly += f".globl {end}\n{end}:\n"
+        if not mac:
+            assembly += '.section .note.GNU-stack,"",%progbits\n'
+        (work / "payload.S").write_text(assembly)
+        subprocess.run(["cc", "-c", "payload.S", "-o", "payload.o"], cwd=work, check=True)
+        subprocess.run(["cc", *main_flags, "-c", ROOT / "runtime/main.c", "-o", "main.o"], cwd=work, check=True)
+        app = work / "app"
+        subprocess.run([*make, f"SAPI_CLI_PATH={app}", "PACKER_OBJECTS=" + " ".join(map(str, objects)),
+                        "packer-link"], cwd=runtime, stdout=sys.stderr, check=True)
+        verify_executable(app)
+        with app.open("rb") as binary:
+            shutil.copyfileobj(binary, sys.stdout.buffer)
+
+
+if __name__ == "__main__":
+    try:
+        link()
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"packer: {exc}")
