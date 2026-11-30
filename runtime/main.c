@@ -23,7 +23,8 @@ int main(int argc, char **argv)
 #endif
     /* The extra argv[0] after -- preserves the invoked name inside PHP. */
     char *options[] = {
-        "-n",
+        "-n", "-denable_dl=0", "-ddisable_functions=dl",
+        "-dopcache.file_cache=", "-dopcache.file_cache_only=0",
 #ifdef PACKER_OPCODE
         "-dopcache.enable_cli=1", PACKER_CACHE_FILES, PACKER_CACHE_MEMORY,
 #endif

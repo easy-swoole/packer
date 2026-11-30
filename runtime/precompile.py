@@ -17,7 +17,8 @@ def compile_files(inputs: list[dict[str, str]], target: str, output_dir: Path) -
         raise ValueError(f"missing matching opcode compiler; run make TARGET={target}")
     digests = {}
     with tempfile.TemporaryDirectory(prefix="packer-opcache-") as cache:
-        cmd = [compiler, "-n", "-ddisplay_errors=stderr", "-dopcache.enable_cli=1",
+        # Zend includes the internal function table in its image compatibility ID.
+        cmd = [compiler, "-n", "-denable_dl=0", "-ddisable_functions=dl", "-ddisplay_errors=stderr", "-dopcache.enable_cli=1",
                "-dopcache.file_cache_only=1", f"-dopcache.file_cache={cache}",
                "-dopcache.file_update_protection=0", "-dopcache.validate_timestamps=0",
                "-dopcache.optimization_level=0"]

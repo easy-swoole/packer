@@ -20,15 +20,21 @@ def protected_index(work, archive):
     key = bytes.fromhex(archive["key"])
     if len(key) != 32:
         raise ValueError("invalid package key")
-    declarations = ["static const unsigned char package_key[32] = {" +
-                    ", ".join(map(str, key)) + "};",
+    # A separate random share per binary avoids embedding the raw AES key as a constant.
+    mask = os.urandom(len(key))
+    masked = bytes(a ^ b for a, b in zip(key, mask))
+    declarations = ["static const volatile unsigned char key_mask[32] = {" + ", ".join(map(str, mask)) + "};",
+                    "static const unsigned char masked_key[32] = {" + ", ".join(map(str, masked)) + "};",
                     "static const struct protected_file protected_files[] = {"]
     with (work / "ciphertext").open("wb") as data:
         for item in sorted(archive["files"], key=lambda f: f["uri"]):
             raw = base64.b64decode(item["sealed"], validate=True)
             uri = c_string(item["uri"])
-            aad = c_string(item["aad"])
-            declarations.append(f"    {{{uri}, {aad}, {data.tell()}, {len(raw)}}},")
+            header = bytes.fromhex(item["aad_header"])
+            if len(header) != 3:
+                raise ValueError("invalid protection record header")
+            octets = ", ".join(map(str, header))
+            declarations.append(f"    {{{uri}, {{{octets}}}, {data.tell()}, {len(raw)}}},")
             data.write(raw)
     declarations.append("};")
     (work / "protected-index.inc").write_text("\n".join(declarations))
@@ -74,9 +80,10 @@ def link():
         assembly = ".section __TEXT,__const\n" if mac else ".section .rodata\n"
         for symbol, filename in symbols:
             symbol = ("_" if mac else "") + symbol
-            assembly += f'.globl {symbol}\n{symbol}:\n.incbin "{filename}"\n'
+            visibility = ".private_extern" if mac else ".hidden"
+            assembly += f'.globl {symbol}\n{visibility} {symbol}\n{symbol}:\n.incbin "{filename}"\n'
             if filename in ("resources", "ciphertext"):
-                assembly += f".globl {symbol}_end\n{symbol}_end:\n"
+                assembly += f".globl {symbol}_end\n{visibility} {symbol}_end\n{symbol}_end:\n"
         if not mac:
             assembly += '.section .note.GNU-stack,"",%progbits\n'
         (work / "payload.S").write_text(assembly)
@@ -85,6 +92,10 @@ def link():
         app = work / "app"
         subprocess.run([*make, f"SAPI_CLI_PATH={app}", "PACKER_OBJECTS=" + " ".join(map(str, objects)),
                         "packer-link"], cwd=runtime, stdout=sys.stderr, check=True)
+        if mac:
+            # Strip only the delivered application. The compiler and cached PHP objects keep symbols.
+            subprocess.run(["strip", "-x", app], check=True)
+            subprocess.run(["codesign", "--force", "--sign", "-", app], stdout=sys.stderr, check=True)
         verify_executable(app, target)
         with app.open("rb") as binary:
             shutil.copyfileobj(binary, sys.stdout.buffer)

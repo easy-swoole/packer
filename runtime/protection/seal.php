@@ -97,7 +97,9 @@ try {
         // A fresh key per package and a distinct 96-bit counter per entry.
         $iv = pack('N3', 0, 0, count($records));
         $uri = 'app://bundle/' . $name;
-        $aad = ($opcode ? 'PACKER-OPCODE1' : 'PACKER1') . "/$mode/$uri";
+        // Authenticate the record format, payload kind, access mode and full bundle URI.
+        $header = pack('C3', 1, (int) $opcode, (int) ($mode === 'DECLARATIONS'));
+        $aad = $header . $uri;
         $data = $opcode ? file_get_contents($record['image']) : $source;
         if ($data === false || ($opcode && !str_starts_with($data, "OPCACHE\0"))) {
             throw new RuntimeException("invalid opcode image for $name");
@@ -110,7 +112,7 @@ try {
             throw new RuntimeException("encryption failed for $name");
         }
         $records[] = [
-            'name' => $name, 'mode' => $mode, 'uri' => $uri, 'aad' => $aad,
+            'name' => $name, 'mode' => $mode, 'uri' => $uri, 'aad_header' => bin2hex($header),
             'sealed' => base64_encode($iv . $tag . $cipher),
             'view' => $mode === 'PRIVATE' ? strlen($source) : base64_encode(renderDeclarations($source)),
         ];

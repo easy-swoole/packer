@@ -2,6 +2,12 @@
 function check(bool $result): void {
     if (!$result) throw new RuntimeException('failed assertion at ' . debug_backtrace()[0]['line']);
 }
+check(!function_exists('dl') && !ini_get('enable_dl'));
+check(ini_set('enable_dl', '1') === false);
+if (extension_loaded('Zend OPcache')) {
+    check(ini_get('opcache.file_cache') === '' && !ini_get('opcache.file_cache_only'));
+    check(ini_set('opcache.file_cache', sys_get_temp_dir()) === false);
+}
 $path = __DIR__ . '/App/Controllers/Order.php';
 require $path;
 require_once __DIR__ . '/App/Controllers/../Controllers/./Order.php';

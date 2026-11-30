@@ -9,7 +9,7 @@
 
 struct protected_file {
     const char *uri;
-    const char *aad;
+    unsigned char aad_header[3]; /* Format version, payload kind, access mode. */
     size_t offset;
     size_t size; /* Full record, including IV and tag. */
 };
@@ -84,9 +84,16 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
     unsigned char *plain = safe_emalloc(1, length, ZEND_MMAP_AHEAD);
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int written = 0, final = 0;
-    bool valid = ctx &&
-        EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, package_key, iv) == 1 &&
-        EVP_DecryptUpdate(ctx, NULL, &written, (const unsigned char *)file->aad, (int)strlen(file->aad)) == 1 &&
+    unsigned char key[sizeof(masked_key)];
+    for (size_t i = 0; i < sizeof(key); ++i) {
+        key[i] = masked_key[i] ^ key_mask[i];
+    }
+    bool initialized = ctx && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, iv) == 1;
+    OPENSSL_cleanse(key, sizeof(key));
+    size_t uri_len = strlen(file->uri);
+    bool valid = initialized && uri_len <= INT_MAX &&
+        EVP_DecryptUpdate(ctx, NULL, &written, file->aad_header, sizeof(file->aad_header)) == 1 &&
+        EVP_DecryptUpdate(ctx, NULL, &written, (const unsigned char *)file->uri, (int)uri_len) == 1 &&
         EVP_DecryptUpdate(ctx, plain, &written, cipher, (int)length) == 1 &&
         EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, PACKER_TAG_LEN, (void *)tag) == 1 &&
         EVP_DecryptFinal_ex(ctx, plain + written, &final) == 1 &&
@@ -95,7 +102,7 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
     if (!valid) {
         OPENSSL_cleanse(plain, length);
         efree(plain);
-        zend_throw_error(NULL, "Authentication failed for %s", file->uri);
+        zend_throw_error(NULL, "Protected file authentication failed");
         return NULL;
     }
 

@@ -19,7 +19,7 @@ from targets import MAC_TARGET, TARGETS, container, host_target, image_name
 CHECK_IMAGE = r"""
 ['record' => $record, 'key' => $key] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 $raw = base64_decode($record['sealed'], true);
-$aad = 'PACKER-OPCODE1/' . $record['mode'] . '/app://bundle/' . $record['name'];
+$aad = pack('C3', 1, 1, (int) ($record['mode'] === 'DECLARATIONS')) . 'app://bundle/' . $record['name'];
 $image = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', hex2bin($key), OPENSSL_RAW_DATA,
                          substr($raw, 0, 12), substr($raw, 12, 16), $aad);
 exit(is_string($image) && str_starts_with($image, "OPCACHE\0")
@@ -48,6 +48,12 @@ $loader->register();
 check(class_exists(Probe\Order::class));
 check((new ReflectionClass(Probe\Order::class))->getDocComment() === '/** Public API. */');
 """))
+        entry.write_text(entry.read_text().replace("<?php", """<?php
+if (($argv[1] ?? '') === '--mode') {
+    echo ini_get('opcache.enable_cli') === '1' ? 'opcode' : 'source';
+    return;
+}
+""", 1))
         collision = project / "App/value.php.bin"
         collision.mkdir()
         (collision / "child.php").write_text("<?php return 42;")
@@ -121,18 +127,27 @@ if (($argv[1] ?? '') === '--pressure') {
         assert result.returncode and result.stderr.splitlines() == [b"packer: opcode queue record 0: Syntax error"], result.stderr
         assert (queue / "failed").exists() and not (queue / "digests").exists()
 
+        def execute(app, *arguments):
+            if target == MAC_TARGET:
+                return subprocess.check_output([app, *arguments], cwd=work)
+            return subprocess.check_output(["docker", "run", "--rm", "--network=none", "--platform", target,
+                                            "-v", f"{work}:/test:ro", image_name(target), f"/test/{app.name}", *arguments])
+
         # Missing and empty protect objects, and a stand-alone script, use ordinary packaging.
         simple = work / "simple.php"
-        simple.write_text("<?php echo PHP_VERSION;")
+        simple.write_text("<?php echo json_encode([function_exists('dl'), (bool) ini_get('enable_dl'), "
+                          "(bool) ini_get('opcache.enable_cli')]);")
         plain_manifest = work / "plain.json"
         plain_config = {"entry": "simple.php", "include": ["simple.php"]}
-        for rules in (None, {}):
+        plain_app = work / "plain-app"
+        for source, rules in ((plain_manifest, None), (plain_manifest, {}), (simple, None)):
             if rules is not None:
                 plain_config["protect"] = rules
             plain_manifest.write_text(json.dumps(plain_config))
-            packed = subprocess.check_output([ROOT / "packer", "--target=" + target, plain_manifest])
-            assert b"PACKER-OPCODE1/" not in packed
-        assert b"PACKER-OPCODE1/" not in subprocess.check_output([ROOT / "packer", "--target=" + target, simple])
+            with plain_app.open("wb") as output:
+                subprocess.run([ROOT / "packer", "--target=" + target, source], stdout=output, check=True)
+            plain_app.chmod(0o755)
+            assert json.loads(execute(plain_app, "-denable_dl=1")) == [False, False, False]
         bad = subprocess.run([ROOT / "packer", "--opcode", plain_manifest], capture_output=True)
         assert bad.returncode and not bad.stdout and b"protected PHP files" in bad.stderr
 
@@ -143,29 +158,36 @@ if (($argv[1] ?? '') === '--pressure') {
         invalid = subprocess.run([ROOT / "packer", "--target=" + target, plain_manifest], capture_output=True)
         assert invalid.returncode and not invalid.stdout and b"simple.php" in invalid.stderr
 
-        def execute(app, *arguments):
-            if target == MAC_TARGET:
-                subprocess.run([app, *arguments], cwd=work, check=True)
-            else:
-                subprocess.run(["docker", "run", "--rm", "--network=none", "--platform", target,
-                                "-v", f"{work}:/test:ro", image_name(target), f"/test/{app.name}", *arguments], check=True)
-
         app = work / "app"
         fallback = work / "source-encrypted"
-        for flags, prefix in [(["--no-opcode"], b"PACKER1"), (["--opcode"], b"PACKER-OPCODE1"), ([], b"PACKER-OPCODE1")]:
+        for flags in (["--no-opcode"], ["--opcode"], []):
             with app.open("wb") as output:
                 subprocess.run([ROOT / "packer", "--target=" + target, *flags, manifest], stdout=output, check=True)
-            assert prefix + b"/PRIVATE/app://bundle/App/value.php" in app.read_bytes()
+            app.chmod(0o755)
+            assert execute(app, "--mode") == (b"source" if flags == ["--no-opcode"] else b"opcode")
+            binary = app.read_bytes()
+            assert b"PACKER1/" not in binary and b"PACKER-OPCODE1/" not in binary
+            if target == MAC_TARGET:
+                subprocess.run(["codesign", "--verify", "--strict", app], check=True)
+                symbols = subprocess.check_output(["nm", app], text=True)
+                for name in ("packer_bootstrap", "packer_resources", "packer_resources_end", "packer_ciphertext",
+                             "packer_ciphertext_end", "packer_install_protection", "packer_restore_opcodes",
+                             "packer_cached_opcodes", "packer_activate_script", "packer_php_main", "packer_set_resources"):
+                    assert not any(line.endswith(" _" + name) for line in symbols.splitlines()), name
+            else:
+                sections = subprocess.check_output(["docker", "run", "--rm", "--network=none", "--platform", target,
+                                                    "-v", f"{app}:/app:ro", image_name(target), "readelf", "-SW", "/app"])
+                assert b".symtab" not in sections
             if flags == ["--no-opcode"]:
                 app.rename(fallback)
                 fallback.chmod(0o755)
         app.chmod(0o755)
         shutil.rmtree(project)
         assert b"opcode-source-only-marker" not in app.read_bytes()
-        execute(app)
-        execute(fallback)
+        assert b"protection OK" in execute(app)
+        assert b"protection OK" in execute(fallback)
         if pressure:
-            execute(app, "--pressure")
+            assert b"OPcache pressure OK" in execute(app, "--pressure")
         print("opcode images, source-free execution and Composer autoload OK")
 
 
