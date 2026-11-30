@@ -15,14 +15,18 @@ def c_string(s):
     return '"' + ''.join(f'\\{b:03o}' for b in s.encode()) + '"'
 
 
-def extract_bootstrap(source, output):
-    while chunk := source.read(65536):
-        public, delimiter, rest = chunk.partition(b"\x00")
-        output.write(public)
-        if delimiter:
-            output.write(delimiter)
-            return rest + source.read()
-    raise ValueError("missing bootstrap terminator")
+def extract_section(source, dest):
+    header = source.read(8)
+    if len(header) != 8:
+        raise ValueError("incomplete payload header")
+    remaining = int.from_bytes(header, "big")
+    with dest.open("wb") as output:
+        while remaining:
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise ValueError("incomplete payload section")
+            output.write(chunk)
+            remaining -= len(chunk)
 
 
 def protected_index(work, archive):
@@ -52,21 +56,35 @@ def link():
     runtime = Path(sys.argv[1]) if len(sys.argv) == 2 else runtime_dir(target)
     with tempfile.TemporaryDirectory(prefix="packer-", dir="/tmp") as tmp:
         work = Path(tmp)
-        with (work / "payload").open("wb") as public:
-            trailer = extract_bootstrap(sys.stdin.buffer, public)
-        symbols = [("packer_bootstrap", "payload")]
+        extract_section(sys.stdin.buffer, work / "payload")
+        extract_section(sys.stdin.buffer, work / "resources")
+        trailer = sys.stdin.buffer.read()
+        symbols = [("packer_bootstrap", "payload"), ("packer_resources", "resources")]
         make = ["make", "-s", "-f", "Makefile", "-f", ROOT / "runtime/link.mk"]
         objects = [work / "main.o", work / "payload.o"]
-        main_flags = []
+        main_flags = ["-DPACKER_RESOURCES"]
+        make.append(f"PACKER_WORK={work}")
         if trailer:
             archive = json.loads(trailer)
             protected_index(work, archive)
             if archive.get("opcode"):
-                main_flags.append("-DPACKER_OPCODE")
+                # Configure numeric strings as literals in the generated launcher header.
+                count = len(archive["files"])
+                capacity = max(10000, 2 * count)
+                if capacity > 1000000:
+                    capacity = 1000000
+                if count > capacity:
+                    raise ValueError("bundle exceeds the maximum number of OPcache entries")
+                image_bytes = (work / "ciphertext").stat().st_size
+                memory_mb = max(128, 32 + (2 * image_bytes + (1 << 20) - 1) // (1 << 20))
+                (work / "cache.h").write_text(
+                    f'#define PACKER_CACHE_FILES "-dopcache.max_accelerated_files={capacity}"\n'
+                    f'#define PACKER_CACHE_MEMORY "-dopcache.memory_consumption={memory_mb}"\n')
+                main_flags += ["-DPACKER_OPCODE", "-include", str(work / "cache.h")]
                 make.append("PACKER_LOADER_FLAGS=-DPACKER_OPCODE")
             symbols.append(("packer_ciphertext", "ciphertext"))
             main_flags.append("-DPACKER_PROTECTED")
-            make.extend(["-f", ROOT / "runtime/protection/link.mk", f"PACKER_WORK={work}",
+            make.extend(["-f", ROOT / "runtime/protection/link.mk",
                          f"PACKER_LOADER={ROOT}/runtime/protection/loader.c"])
             objects.append(work / "loader.o")
         mac = target == MAC_TARGET
@@ -74,14 +92,13 @@ def link():
         for symbol, filename in symbols:
             symbol = ("_" if mac else "") + symbol
             assembly += f'.globl {symbol}\n{symbol}:\n.incbin "{filename}"\n'
-        if trailer:
-            end = ("_" if mac else "") + "packer_ciphertext_end"
-            assembly += f".globl {end}\n{end}:\n"
+            if filename in ("resources", "ciphertext"):
+                assembly += f".globl {symbol}_end\n{symbol}_end:\n"
         if not mac:
             assembly += '.section .note.GNU-stack,"",%progbits\n'
         (work / "payload.S").write_text(assembly)
-        subprocess.run(["cc", "-c", "payload.S", "-o", "payload.o"], cwd=work, check=True)
-        subprocess.run(["cc", *main_flags, "-c", ROOT / "runtime/main.c", "-o", "main.o"], cwd=work, check=True)
+        make.append("PACKER_MAIN_FLAGS=" + " ".join(main_flags))
+        subprocess.run([*make, *objects[:2]], cwd=runtime, stdout=sys.stderr, check=True)
         app = work / "app"
         subprocess.run([*make, f"SAPI_CLI_PATH={app}", "PACKER_OBJECTS=" + " ".join(map(str, objects)),
                         "packer-link"], cwd=runtime, stdout=sys.stderr, check=True)

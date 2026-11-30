@@ -1,6 +1,6 @@
 /* Included in PHP 8.4.28's zend_file_cache.c to reuse its private relocation code.
  * The input is an authenticated image produced by the matching build of PHP. */
-zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *image, size_t length)
+zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *image, size_t length, void **verified)
 {
     zend_file_cache_metainfo header;
     if (!accel_startup_ok || length < sizeof(header)) {
@@ -32,13 +32,18 @@ zend_op_array *packer_restore_opcodes(zend_string *uri, const unsigned char *ima
     HANDLE_BLOCK_INTERRUPTIONS();
     SHM_UNPROTECT();
     zend_persistent_script *script = zend_file_cache_install_image(uri, estrdup(ZSTR_VAL(uri)),
-                                                                  header, buf, checkpoint);
+                                                                  header, buf, checkpoint, true);
     SHM_PROTECT();
     HANDLE_UNBLOCK_INTERRUPTIONS();
-    if (!script || !zend_string_equals(uri, script->script.filename)) {
+    if (!script) {
+        zend_throw_error(NULL, "OPcache shared storage unavailable for %s; check cache capacity or pending restart", ZSTR_VAL(uri));
+        return NULL;
+    }
+    if (!zend_string_equals(uri, script->script.filename)) {
         goto invalid;
     }
     extern zend_op_array *packer_activate_script(zend_persistent_script *);
+    *verified = script;
     return packer_activate_script(script);
 
 invalid:

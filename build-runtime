@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -67,16 +68,30 @@ def fingerprint(php, extensions, flags, opcode):
     digest = hashlib.sha256()
     env = {k: os.getenv(k) for k in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
                                       "LIBS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PACKER_IMAGE_ID")}
-    digest.update(json.dumps([flags, env, platform.platform()]).encode())
-    for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc"]:
+    toolchain = [platform.system(), platform.machine()]
+    if platform.system() == "Darwin":
+        toolchain += [subprocess.check_output(cmd, text=True).strip() for cmd in
+                      [shlex.split(os.getenv("CC") or "cc") + ["--version"], ["xcrun", "--show-sdk-path"]]]
+    digest.update(json.dumps([RUNTIME_ABI, flags, env, toolchain]).encode())
+    for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc", ROOT / "runtime/resources.inc"]:
         digest.update(path.read_bytes())
     if opcode:
         for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk", ROOT / "runtime/opcode/file-cache.patch"]:
             digest.update(path.read_bytes())
     for name, root in [("php-src", php), *sorted(extensions.items())]:
         digest.update(os.fsencode(root))
-        for folder, dirs, files in os.walk(root, followlinks=True):
+        ancestors = {root: frozenset()}
+        def walk_error(error):
+            raise error
+        for folder, dirs, files in os.walk(root, followlinks=True, onerror=walk_error):
+            folder = Path(folder)
+            parents = ancestors.pop(folder)
+            resolved = folder.resolve()
+            if resolved in parents:
+                raise ValueError(f"cyclic directory symlink: {folder}")
             dirs[:] = sorted(d for d in dirs if d != ".git")
+            for child in dirs:
+                ancestors[folder / child] = parents | {resolved}
             for filename in sorted(files):
                 if filename == ".git":
                     continue
@@ -121,7 +136,12 @@ def compile_runtime(work, php, extensions, flags, opcode):
                           r"int packer_php_main(\1)", cli.read_text())
     if count != 1:
         raise ValueError("unsupported php-src CLI entry signature")
-    cli.write_text(code)
+    anchor = "static const zend_function_entry additional_functions[] = {"
+    if code.count(anchor) != 1:
+        raise ValueError("unsupported php-src CLI functions table")
+    cli.write_text(code.replace(anchor, (ROOT / "runtime/resources.inc").read_text() + "\n" + anchor
+                                + "\n    PHP_FE(packer_resource_read, arginfo_packer_resource_read)"))
+
     standard = work / "ext/standard/file.c"
     source = standard.read_text()
     realpath = re.search(r"(?ms)^PHP_FUNCTION\(realpath\)\s*\{.*?^}", source)
@@ -149,14 +169,14 @@ def compile_runtime(work, php, extensions, flags, opcode):
                          for name in extensions)
         checks += "echo 'PHP ', PHP_VERSION, PHP_EOL;"
         (probe / "probe.c").write_text("const char packer_bootstrap[] = " + json.dumps(checks) + ";")
-        for source in [ROOT / "runtime/main.c", probe / "probe.c"]:
-            subprocess.run(["cc", "-c", source, "-o", probe / (source.stem + ".o")], check=True)
+        for source in [probe / "probe.c", ROOT / "runtime/main.c"]:
+            subprocess.run([*make, f"PACKER_WORK={probe}", probe / (source.stem + ".o")], cwd=work, check=True)
         subprocess.run([*make, "-s", f"SAPI_CLI_PATH={probe}/app",
                         f"PACKER_OBJECTS={probe}/main.o {probe}/probe.o", "packer-link"], cwd=work, check=True)
         if opcode:
             (probe / "cli.c").write_text("extern int packer_php_main(int, char **);\n"
                                          "int main(int argc, char **argv) { return packer_php_main(argc, argv); }\n")
-            subprocess.run(["cc", "-c", probe / "cli.c", "-o", probe / "cli.o"], check=True)
+            subprocess.run([*make, f"PACKER_WORK={probe}", probe / "cli.o"], cwd=work, check=True)
             subprocess.run([*make, "-s", f"SAPI_CLI_PATH={work}/opcode-php",
                             f"PACKER_OBJECTS={probe}/cli.o", "packer-link"], cwd=work, check=True)
         verify_executable(probe / "app")
@@ -175,7 +195,8 @@ def build(config, target, opcode):
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = fingerprint(php, extensions, flags, opcode)
         work = directory / ("runtime-" + key)
-        if not (work / ".complete").exists():
+        stamp = work / ".complete"
+        if not stamp.is_file() or stamp.read_text().strip() != RUNTIME_ABI:
             print(f"Building from {php}", flush=True)
             # configure embeds absolute paths. Keep this directory at its final location.
             if work.exists():

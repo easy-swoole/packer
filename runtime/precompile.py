@@ -20,18 +20,21 @@ def compile_files(inputs, target, output_dir):
         cmd = [compiler, "-n", "-ddisplay_errors=stderr", "-dopcache.enable_cli=1",
                "-dopcache.file_cache_only=1", f"-dopcache.file_cache={cache}",
                "-dopcache.file_update_protection=0", "-dopcache.validate_timestamps=0",
-               "-dopcache.optimization_level=0", ROOT / "runtime/opcode/compile.php"]
-        for index, (name, path, mode) in enumerate(inputs):
-            result = subprocess.run(cmd, input=json.dumps([name, path]).encode(),
-                                    stdout=subprocess.PIPE, check=True)
-            # PHP 8.4 appends the bundle URI to the system ID in its cache path.
-            caches = list(Path(cache).glob("*app:"))
-            image = caches[0] / "bundle" / (name + ".bin") if len(caches) == 1 else None
-            if image is None or not image.is_file():
-                raise ValueError(f"OPcache did not compile {name}")
-            # Remove the cache entry before processing another path, e.g. a.php.bin/child.php.
-            shutil.move(str(image), output_dir / f"{index}.bin")
-            digests.append(result.stdout.decode("ascii").strip())
+               "-dopcache.optimization_level=0"]
+        for start in range(0, len(inputs), 128):
+            batch = inputs[start:start + 128]
+            with tempfile.TemporaryDirectory(prefix="packer-queue-", dir=cache) as tmp:
+                queue = Path(tmp)
+                for i, (name, path, _) in enumerate(batch):
+                    (queue / f"{i}.json").write_text(json.dumps([name, path, start + i]))
+                subprocess.run([*cmd, f"--repeat={len(batch)}", ROOT / "runtime/opcode/compile.php", queue],
+                               stdout=subprocess.DEVNULL, check=True)
+                hashes = (queue / "digests").read_text().splitlines()
+                if len(hashes) != len(batch):
+                    raise ValueError("incomplete opcode compiler output")
+                for i in range(start, start + len(batch)):
+                    shutil.move(str(queue / f"{i}.bin"), output_dir / f"{i}.bin")
+                digests.extend(hashes)
     return str(runtime), digests
 
 

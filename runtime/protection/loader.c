@@ -19,7 +19,9 @@ static zend_op_array *(*previous_compile)(zend_file_handle *, int);
 #ifdef PACKER_OPCODE
 #include "Zend/zend_extensions.h"
 extern zend_extension zend_extension_entry;
-extern zend_op_array *packer_restore_opcodes(zend_string *, const unsigned char *, size_t);
+extern zend_op_array *packer_restore_opcodes(zend_string *, const unsigned char *, size_t, void **);
+extern zend_op_array *packer_cached_opcodes(zend_string *, const void *);
+ZEND_TLS void *verified[sizeof(protected_files) / sizeof(protected_files[0])];
 static void (*previous_activate)(void);
 #else
 static zend_result (*previous_startup)(void);
@@ -34,6 +36,9 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
 {
     /* Pre-open only bundle paths and relative includes (which can resolve into the bundle).
      * The stream supplies the canonical opened_path, including in the require_once case. */
+    if (!fh->filename) {
+        return previous_compile(fh, type);
+    }
     if (fh->type == ZEND_HANDLE_FILENAME) {
         const char *name = ZSTR_VAL(fh->filename);
         if (name[0] == '/' || (strstr(name, "://") && strncmp(name, "app://", 6) != 0)) {
@@ -56,6 +61,13 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
         return previous_compile(fh, type);
     }
 
+#ifdef PACKER_OPCODE
+    void **slot = &verified[file - protected_files];
+    zend_op_array *cached = packer_cached_opcodes(fh->opened_path, *slot);
+    if (cached || EG(exception)) {
+        return cached;
+    }
+#endif
     size_t archive_len = (uintptr_t)packer_ciphertext_end - (uintptr_t)packer_ciphertext;
     if (file->offset > archive_len || archive_len - file->offset < 28 ||
         file->length > archive_len - file->offset - 28 || file->length > INT_MAX) {
@@ -84,7 +96,7 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
     }
 
 #ifdef PACKER_OPCODE
-    zend_op_array *compiled = packer_restore_opcodes(fh->opened_path, plain, file->length);
+    zend_op_array *compiled = packer_restore_opcodes(fh->opened_path, plain, file->length, slot);
     OPENSSL_cleanse(plain, file->length);
     efree(plain);
 #else
@@ -101,6 +113,7 @@ static zend_op_array *compile_protected(zend_file_handle *fh, int type)
 /* Request activation follows OPcache startup, so our loader sees bundle includes first. */
 static void activate_compiler(void)
 {
+    memset(verified, 0, sizeof(verified));
     if (previous_activate) {
         previous_activate();
     }

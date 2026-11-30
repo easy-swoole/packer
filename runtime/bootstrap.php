@@ -6,11 +6,13 @@ final class Bundle
     public $context;
     public static array $files;
     public static array $directories;
-    private string $contents = '';
+    private ?string $contents = null; // In-memory source supplied by the build-time compiler.
+    private int $offset = 0;
+    private int $size = 0;
     private int $position = 0;
     private array $children = [];
 
-    private static function path(string $uri, bool $checkParents = false): ?string
+    private static function path(string $uri): ?string
     {
         if ($uri === 'app://bundle') {
             return '';
@@ -20,7 +22,7 @@ final class Bundle
         }
         $parts = [];
         foreach (explode('/', substr($uri, 13)) as $part) {
-            if ($checkParents && !isset(self::$directories[implode('/', $parts)])) {
+            if (!isset(self::$directories[implode('/', $parts)])) {
                 return null;
             }
             if ($part === '' || $part === '.') {
@@ -40,7 +42,7 @@ final class Bundle
 
     public static function realpath(string $uri): string|false
     {
-        $path = self::path($uri, true);
+        $path = self::path($uri);
         if ($path === null || !(isset(self::$files[$path]) || isset(self::$directories[$path]))) {
             return false;
         }
@@ -50,7 +52,7 @@ final class Bundle
     public function stream_open($uri, $mode, $options, &$openedPath): bool
     {
         $path = self::path($uri);
-        if ($path === null || !in_array($mode, ['r', 'rb', 'rt'], true)
+        if ($path === null || !in_array($mode, ['r', 'rb', 'rt', 're', 'rbe', 'reb', 'rte', 'ret'], true)
             || !isset(self::$files[$path])) {
             return false;
         }
@@ -60,9 +62,11 @@ final class Bundle
             if (!($options & 0x80)) { // STREAM_OPEN_FOR_INCLUDE in php_streams.h
                 return false;
             }
-            $this->contents = '';
+        } elseif (is_string($view)) {
+            $this->contents = $view;
+            $this->size = strlen($view);
         } else {
-            $this->contents = base64_decode($view);
+            [$this->offset, $this->size] = $view;
         }
         $openedPath = 'app://bundle/' . $path;
         return true;
@@ -70,12 +74,18 @@ final class Bundle
 
     public function stream_read($count): string
     {
-        $data = substr($this->contents, $this->position, $count);
+        $count = min($count, $this->size - $this->position);
+        if ($count <= 0) {
+            return '';
+        }
+        $data = $this->contents === null
+            ? \packer_resource_read($this->offset + $this->position, $count)
+            : substr($this->contents, $this->position, $count);
         $this->position += strlen($data);
         return $data;
     }
 
-    public function stream_eof(): bool { return $this->position >= strlen($this->contents); }
+    public function stream_eof(): bool { return $this->position >= $this->size; }
     public function stream_tell(): int { return $this->position; }
     public function stream_set_option($option, $arg1, $arg2): bool { return false; }
 
@@ -84,7 +94,7 @@ final class Bundle
         $pos = match ($whence) {
             SEEK_SET => $offset,
             SEEK_CUR => $this->position + $offset,
-            SEEK_END => strlen($this->contents) + $offset,
+            SEEK_END => $this->size + $offset,
             default => -1,
         };
         if ($pos < 0) {
@@ -96,13 +106,14 @@ final class Bundle
 
     private static function statResult(int $mode, int $size): array
     {
-        return [0, 0, $mode, 1, 0, 0, 0, $size, 0, 0, 0, -1, -1,
-            'mode' => $mode, 'size' => $size];
+        return ['dev' => 0, 'ino' => 0, 'mode' => $mode, 'nlink' => 1, 'uid' => 0,
+            'gid' => 0, 'rdev' => 0, 'size' => $size, 'atime' => 0, 'mtime' => 0,
+            'ctime' => 0, 'blksize' => -1, 'blocks' => -1];
     }
 
     public function stream_stat(): array
     {
-        return self::statResult(0100444, strlen($this->contents));
+        return self::statResult(0100444, $this->size);
     }
 
     public function url_stat($uri, $flags): array|false
@@ -117,12 +128,8 @@ final class Bundle
         if (!isset(self::$files[$path])) {
             return false;
         }
-        $encoded = self::$files[$path];
-        if (is_int($encoded)) {
-            return self::statResult(0100444, $encoded);
-        }
-        $size = intdiv(strlen($encoded), 4) * 3;
-        $size -= str_ends_with($encoded, '==') ? 2 : (int)str_ends_with($encoded, '=');
+        $view = self::$files[$path];
+        $size = is_array($view) ? $view[1] : (is_int($view) ? $view : strlen($view));
         return self::statResult(0100444, $size);
     }
 

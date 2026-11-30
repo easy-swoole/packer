@@ -97,6 +97,7 @@ try {
             'view' => $mode === 'PRIVATE' ? strlen($source) : base64_encode(renderDeclarations($source)),
         ];
     }
+    unset($name);
     echo json_encode(['key' => bin2hex($key), 'files' => $records, 'opcode' => $opcode], JSON_THROW_ON_ERROR);
 } catch (Throwable $error) {
     fwrite(STDERR, 'packer: ' . ($name ?? 'protection') . ': ' . $error->getMessage() . PHP_EOL);

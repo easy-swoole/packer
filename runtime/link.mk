@@ -22,3 +22,13 @@ packer-link:
 	    $(PHP_GLOBAL_OBJS:.lo=.o) $(PHP_BINARY_OBJS:.lo=.o) $(PHP_CLI_OBJS:.lo=.o) \
 	    -Wl,--start-group $(EXTRA_LIBS) $(ZEND_EXTRA_LIBS) -Wl,--end-group -o $(SAPI_CLI_PATH)
 endif
+
+# Use the compiler and target flags recorded by PHP configure for every object.
+ifdef PACKER_WORK
+$(PACKER_WORK)/main.o: $(dir $(lastword $(filter %/link.mk,$(MAKEFILE_LIST))))main.c
+	$(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) $(PACKER_MAIN_FLAGS) -c $< -o $@
+$(PACKER_WORK)/%.o: $(PACKER_WORK)/%.c
+	$(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) -c $< -o $@
+$(PACKER_WORK)/payload.o: $(PACKER_WORK)/payload.S
+	cd "$(PACKER_WORK)" && $(CC) $(CPPFLAGS) $(CFLAGS_CLEAN) -c payload.S -o payload.o
+endif

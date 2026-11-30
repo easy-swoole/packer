@@ -5,7 +5,7 @@
  }
  
 +static zend_persistent_script *zend_file_cache_install_image(zend_string *full_path, char *filename,
-+        zend_file_cache_metainfo info, void *mem, void *checkpoint);
++        zend_file_cache_metainfo info, void *mem, void *checkpoint, bool require_shared);
 +
  zend_persistent_script *zend_file_cache_script_load(zend_file_handle *file_handle)
  {
@@ -29,11 +29,11 @@
  		return NULL;
  	}
 +
-+	return zend_file_cache_install_image(full_path, filename, info, mem, checkpoint);
++	return zend_file_cache_install_image(full_path, filename, info, mem, checkpoint, false);
 +}
 +
 +static zend_persistent_script *zend_file_cache_install_image(zend_string *full_path, char *filename,
-+        zend_file_cache_metainfo info, void *mem, void *checkpoint)
++        zend_file_cache_metainfo info, void *mem, void *checkpoint, bool require_shared)
 +{
 +	zend_persistent_script *script;
 +	zend_accel_hash_entry *bucket;
@@ -44,3 +44,15 @@
  
  	if (!file_cache_only &&
  	    !ZCSG(restart_in_progress) &&
+@@ -1952,6 +1965,11 @@
+ 		zend_accel_pending_ce_cache_begin();
+ 	} else {
+ use_process_mem:
++		if (require_shared) {
++			zend_arena_release(&CG(arena), checkpoint);
++			efree(filename);
++			return NULL;
++		}
+ 		buf = mem;
+ 		cache_it = false;
+ 	}

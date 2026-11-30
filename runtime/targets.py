@@ -16,7 +16,7 @@ LINUX_TARGETS = {
 MAC_TARGET = "darwin/arm64"
 TARGETS = (*LINUX_TARGETS, MAC_TARGET)
 CACHE = Path("/packer-cache")
-RUNTIME_ABI = "bundle-realpath-1"
+RUNTIME_ABI = "bundle-resources-2"
 
 
 def cache_dir(target):

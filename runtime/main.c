@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5,17 +6,30 @@
 extern const char packer_bootstrap[];
 extern int packer_php_main(int argc, char **argv);
 
+#ifdef PACKER_RESOURCES
+extern const char packer_resources[], packer_resources_end[];
+extern void packer_set_resources(const char *, size_t);
+#endif
+
 #ifdef PACKER_PROTECTED
 extern void packer_install_protection(void);
 #endif
 
 int main(int argc, char **argv)
 {
+    char *empty_argv[] = { "app", NULL };
+    if (argc <= 0 || !argv || !argv[0]) {
+        argc = 1;
+        argv = empty_argv;
+    }
+#ifdef PACKER_RESOURCES
+    packer_set_resources(packer_resources, (uintptr_t)packer_resources_end - (uintptr_t)packer_resources);
+#endif
     /* The extra argv[0] after -- preserves the invoked name inside PHP. */
     char *options[] = {
         "-n",
 #ifdef PACKER_OPCODE
-        "-dopcache.enable_cli=1",
+        "-dopcache.enable_cli=1", PACKER_CACHE_FILES, PACKER_CACHE_MEMORY,
 #endif
         "-r", (char *)packer_bootstrap, "--"
     };

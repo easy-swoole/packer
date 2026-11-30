@@ -13,7 +13,9 @@ sys.dont_write_bytecode = True
 packer = runpy.run_path(str(ROOT / "packer"))
 parser = argparse.ArgumentParser()
 parser.add_argument("--target", choices=packer["TARGETS"], default=packer["host_target"]())
-target = parser.parse_args().target
+parser.add_argument("--pressure", action="store_true", help="also exercise a full OPcache segment")
+args = parser.parse_args()
+target = args.target
 CHECK_IMAGE = r"""
 [$record, $key] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
 $raw = base64_decode($record['sealed'], true);
@@ -44,8 +46,32 @@ check((new ReflectionClass(Probe\Order::class))->getDocComment() === '/** Public
     collision = project / "App/value.php.bin"
     collision.mkdir()
     (collision / "child.php").write_text("<?php return 42;")
+    (project / "App/notes.md").write_bytes(b"Example: <?php echo 1; ?>\0end")
+    # These may be shipped together even though they cannot be loaded in one request.
+    for name in ("first.php", "second.php"):
+        (project / "App" / name).write_text("<?php function independent_definition() {}")
+    alias = project / "App/Z.php.bin"
+    alias.mkdir()
+    (alias / "child.php").write_text("<?php return 4;")
+    (project / "App/z.php").write_text("<?php return 3;")
     with entry.open("a") as script:
         script.write("""
+check((include __DIR__ . '/App/Z.php.bin/child.php') === 4);
+check((include __DIR__ . '/App/z.php') === 3);
+$asset = __DIR__ . '/App/notes.md';
+$raw = "Example: <?php echo 1; ?>\\0end";
+check(file_get_contents($asset) === $raw);
+foreach (['re', 'rbe'] as $mode) {
+    $stream = fopen($asset, $mode);
+    check(fseek($stream, -3, SEEK_END) === 0 && fread($stream, 3) === 'end');
+    check(fstat($stream)['nlink'] === 1);
+    fclose($stream);
+}
+check(stat($asset)['mtime'] === 0 && stat($asset)['blksize'] === -1);
+foreach ([$asset . '/', __DIR__ . '/missing/../App/notes.md', __DIR__ . '/app/notes.md'] as $bad) {
+    check(!file_exists($bad) && @file_get_contents($bad) === false && realpath($bad) === false);
+}
+check(!is_dir($asset . '/..') && @opendir($asset . '/..') === false);
 $usage = memory_get_usage();
 for ($i = 0; $i < 5000; ++$i) {
     check((include __DIR__ . '/App/value.php') === 20);
@@ -56,6 +82,16 @@ check(memory_get_usage() - $usage < 256 * 1024);
     manifest = project / "packer.json"
     config = json.loads(manifest.read_text())
     config["include"].append("ClassLoader.php")
+    if args.pressure:
+        shutil.copy(ROOT / "tests/cache-pressure.php", project)
+        config["include"].append("cache-pressure.php")
+        (project / "App/cold.php").write_text("<?php $v=0;\n" + "$v++;\n" * 30000 + "return $v;")
+        entry.write_text(entry.read_text().replace("<?php", """<?php
+if (($argv[1] ?? '') === '--pressure') {
+    require __DIR__ . '/cache-pressure.php';
+    return;
+}
+""", 1))
     manifest.write_text(json.dumps(config))
 
     # Inspect authenticated records before linking. A strings scan of ciphertext
@@ -89,13 +125,13 @@ check(memory_get_usage() - $usage < 256 * 1024);
     invalid = subprocess.run([ROOT / "packer", "--target=" + target, plain_manifest], capture_output=True)
     assert invalid.returncode and not invalid.stdout and b"simple.php" in invalid.stderr
 
-    def execute(app):
+    def execute(app, *arguments):
         if target == packer["MAC_TARGET"]:
-            subprocess.run([app], cwd=work, check=True)
+            subprocess.run([app, *arguments], cwd=work, check=True)
         else:
             from targets import image_name
             subprocess.run(["docker", "run", "--rm", "--network=none", "--platform", target,
-                            "-v", f"{work}:/test:ro", image_name(target), f"/test/{app.name}"], check=True)
+                            "-v", f"{work}:/test:ro", image_name(target), f"/test/{app.name}", *arguments], check=True)
 
     app = work / "app"
     fallback = work / "source-encrypted"
@@ -111,4 +147,6 @@ check(memory_get_usage() - $usage < 256 * 1024);
     assert b"opcode-source-only-marker" not in app.read_bytes()
     execute(app)
     execute(fallback)
+    if args.pressure:
+        execute(app, "--pressure")
     print("opcode images, source-free execution and Composer autoload OK")
