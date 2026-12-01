@@ -18,6 +18,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
+from config import read_config
 from patch_php import patch_php
 from targets import (LINUX_TARGETS, RUNTIME_ABI, TARGETS, cache_dir, container, host_target,
                      needs_container, prepare_toolchain, verify_executable)
@@ -43,7 +44,7 @@ def configure_args(spec, field):
 
 
 def settings(config, opcode, opcode_seed):
-    data = json.loads(config.read_text())
+    data = read_config(config)
     if not isinstance(data, dict) or data.keys() - {"php", "extensions", "configure"}:
         raise ValueError("expected php, extensions and configure in the runtime config")
     php = source_dir(config.parent, data.get("php"), "sapi/cli/php_cli.c")

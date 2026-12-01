@@ -1,4 +1,6 @@
 """Build targets, cached toolchains, and executable format checks."""
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import os
 import platform
@@ -20,10 +22,25 @@ CACHE = Path("/packer-cache")
 RUNTIME_ABI = "bundle-resources-5"
 
 
+def local_cache_dir(target: str) -> Path:
+    return ROOT / ".build" / target.replace("/", "-")
+
+
 def cache_dir(target: str) -> Path:
     if target in LINUX_TARGETS and os.environ.get("PACKER_DOCKER_CACHE") == "1":
         return CACHE
-    return ROOT / ".build" / target.replace("/", "-")
+    return local_cache_dir(target)
+
+
+@contextmanager
+def lock_cache(directory: Path, mode: int):
+    # The directory itself is stable across builds and can be opened on read-only caches.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _host_platform() -> str:
@@ -78,11 +95,15 @@ def prepare_toolchain(target: str) -> None:
                        stdin=recipe, check=True)
 
 
+def volume_name(target: str) -> str:
+    arch = target.split("/")[1]
+    return f"php-packer-{arch}-" + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+
+
 def container(target: str, args: Sequence[Union[str, Path]], mounts: Sequence[Path] = (),
               writing: bool = False, opcode_output: Optional[Path] = None) -> list[Union[str, Path]]:
     image = image_name(target)
-    arch = target.split("/")[1]
-    volume = f"php-packer-{arch}-" + hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:16]
+    volume = volume_name(target)
     if not writing:
         # docker run -v would silently create a missing named volume.
         images = subprocess.check_output(["docker", "image", "ls", "-q", image], text=True)

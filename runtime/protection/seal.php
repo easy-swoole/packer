@@ -76,7 +76,10 @@ try {
     if (!is_bool($opcode) || !is_array($files) || !array_is_list($files)) {
         throw new RuntimeException('invalid protection request');
     }
-    foreach ($files as $record) {
+    if ($argc !== 2 || !($sealed = fopen($argv[1] . '/ciphertext', 'xb'))) {
+        throw new RuntimeException('cannot create ciphertext file');
+    }
+    foreach ($files as $index => $record) {
         unset($name);
         if (!is_array($record) || !is_string($record['name'] ?? null) || !is_string($record['path'] ?? null) ||
             !in_array($record['mode'] ?? null, ['PRIVATE', 'DECLARATIONS'], true)) {
@@ -95,7 +98,7 @@ try {
             throw new RuntimeException("source changed during opcode compilation: $name");
         }
         // A fresh key per package and a distinct 96-bit counter per entry.
-        $iv = pack('N3', 0, 0, count($records));
+        $iv = pack('N3', 0, 0, $index);
         $uri = 'app://bundle/' . $name;
         // Authenticate the record format, payload kind, access mode and full bundle URI.
         $header = pack('C3', 1, (int) $opcode, (int) ($mode === 'DECLARATIONS'));
@@ -111,11 +114,29 @@ try {
         if ($cipher === false || strlen($tag) !== GCM_TAG_LENGTH) {
             throw new RuntimeException("encryption failed for $name");
         }
+        $prefix = $iv . $tag;
+        if (fwrite($sealed, $prefix) !== strlen($prefix) || fwrite($sealed, $cipher) !== strlen($cipher)) {
+            throw new RuntimeException('cannot write ciphertext');
+        }
+        $size = strlen($prefix) + strlen($cipher);
+        unset($data, $cipher);
+        $view = strlen($source);
+        if ($mode === 'DECLARATIONS') {
+            $view = "$index.view";
+            $declarations = renderDeclarations($source);
+            if (file_put_contents($argv[1] . '/' . $view, $declarations) !== strlen($declarations)) {
+                throw new RuntimeException('cannot write declarations');
+            }
+            unset($declarations);
+        }
+        unset($source);
         $records[] = [
             'name' => $name, 'mode' => $mode, 'uri' => $uri, 'aad_header' => bin2hex($header),
-            'sealed' => base64_encode($iv . $tag . $cipher),
-            'view' => $mode === 'PRIVATE' ? strlen($source) : base64_encode(renderDeclarations($source)),
+            'size' => $size, 'view' => $view,
         ];
+    }
+    if (!fclose($sealed)) {
+        throw new RuntimeException('cannot finish ciphertext file');
     }
     unset($name);
     echo json_encode(['key' => bin2hex($key), 'files' => $records, 'opcode' => $opcode], JSON_THROW_ON_ERROR);

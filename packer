@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+from contextlib import ExitStack, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,54 +15,99 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
 from manifest import check_spelling, collect
 from payload import write_payload
-from targets import TARGETS, container, host_target, needs_container, runtime_dir
+from targets import TARGETS, cache_dir, container, host_target, lock_cache, needs_container, runtime_dir
 
 
-def pack(source, target, opcode=None):
-    manifest = collect(source)
+@contextmanager
+def executable_output(path, mode):
+    if path is None:
+        yield sys.stdout.buffer
+        return
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".packer-")
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as binary:
+            yield binary
+            binary.flush()
+            os.fchmod(binary.fileno(), mode)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def pack(source, target, opcode=None, output=None):
+    info = None
+    mode = None
+    if output is None:
+        if sys.stdout.isatty():
+            raise ValueError("specify -o PATH or redirect stdout to the output executable")
+        info = os.fstat(sys.stdout.fileno())
+    else:
+        output = output.parent.resolve() / output.name
+        try:
+            info = output.lstat()
+        except FileNotFoundError:
+            mask = os.umask(0o077)
+            os.umask(mask)
+            mode = (0o755 & ~mask) | stat.S_IXUSR
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"output must be a regular file: {output}")
+            # Preserve existing access and grant execution to readers.
+            permissions = info.st_mode & 0o777
+            mode = permissions | ((permissions & 0o444) >> 2) | stat.S_IXUSR
+    manifest = collect(source, output)
+    if info is not None and (os.path.samestat(info, source.stat()) or
+                             any(os.path.samestat(info, path.stat()) for path in manifest.files.values())):
+        raise ValueError("output overlaps the input manifest or an included file")
     if opcode is None:
         opcode = bool(manifest.protected)
     if opcode and not manifest.protected:
         raise ValueError("--opcode requires a manifest with protected PHP files")
     linker = ROOT / "runtime/link-payload"
-    if not needs_container(target):
-        runtime_dir(target)
-        cmd = [sys.executable, linker]
-    else:
-        cmd = container(target, ["python3", linker])
-    if sys.stdout.isatty():
-        raise ValueError("redirect stdout to the output executable")
-    with tempfile.TemporaryFile() as payload:
+    with ExitStack() as stack:
+        if needs_container(target):
+            cmd = container(target, ["python3", linker])
+        else:
+            try:
+                stack.enter_context(lock_cache(cache_dir(target), fcntl.LOCK_SH))
+            except FileNotFoundError:
+                raise ValueError(f"missing runtime for {target}; run make TARGET={target}") from None
+            runtime_dir(target)
+            cmd = [sys.executable, linker]
+        payload = stack.enter_context(tempfile.TemporaryFile())
         runtime = write_payload(payload, manifest, target if opcode else None, source.parent)
         if runtime:
             cmd.append(runtime)  # Link the exact build selected by the target compiler.
         payload.seek(0)
-        subprocess.run(cmd, stdin=payload, check=True,
-                       env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
+        with executable_output(output, mode) as binary:
+            subprocess.run(cmd, stdin=payload, stdout=binary, check=True,
+                           env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Package a PHP script or project into an executable written to stdout.",
-        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode | --no-opcode] source",
+        description="Package a PHP script or project into an executable. Output defaults to stdout.",
+        usage="%(prog)s init | %(prog)s [--target=OS/ARCH] [--opcode | --no-opcode] [-o PATH] source",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Run make init in the tool directory to create runtime.json.\n\n"
                "Examples\n  ./packer init\n  ./packer index.php > app\n"
-               "  ./packer --target=linux/amd64 packer.json > app\n  chmod +x app && ./app",
+               "  ./packer --target=linux/amd64 packer.json -o app",
     )
     parser.add_argument("source", nargs="?", help="PHP script, project manifest, or init to create packer.json")
+    parser.add_argument("-o", "--output", type=Path, metavar="PATH", help="atomically publish an executable at PATH")
     parser.add_argument("--opcode", action=argparse.BooleanOptionalAction, default=None,
                         help="precompile protected files by default (PHP 8.4.28); use --no-opcode for source encryption")
     parser.add_argument("--target", choices=TARGETS, help="defaults to the host platform; build other targets with make TARGET=OS/ARCH")
     try:
         args = parser.parse_args()
         if args.source is None:
-            if args.target or args.opcode is not None:
+            if args.target or args.opcode is not None or args.output is not None:
                 parser.error("specify a PHP script or project manifest")
             parser.print_help()
         elif args.source == "init":
-            if args.target or args.opcode is not None:
-                parser.error("target and opcode options apply only when packaging")
+            if args.target or args.opcode is not None or args.output is not None:
+                parser.error("output, target and opcode options apply only when packaging")
             try:
                 with Path("packer.json").open("x", encoding="utf-8") as manifest:
                     json.dump({"entry": "index.php", "include": ["index.php"]}, manifest, indent=2)
@@ -71,7 +119,7 @@ if __name__ == "__main__":
             source = Path(args.source)
             root = Path(source.anchor) if source.is_absolute() else Path.cwd()
             check_spelling(root, source.relative_to(root) if source.is_absolute() else source, "source", {})
-            pack(source.resolve(strict=True), args.target or host_target(), args.opcode)
+            pack(source.resolve(strict=True), args.target or host_target(), args.opcode, args.output)
     except subprocess.CalledProcessError as exc:
         sys.exit(exc.returncode)  # The linker or Docker printed the diagnostic.
     except (OSError, ValueError) as exc:

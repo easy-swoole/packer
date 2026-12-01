@@ -1,10 +1,12 @@
 """Read project manifests and enforce bundle path semantics."""
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import unicodedata
+from typing import Optional
+
+from config import read_config
 
 
 def relative_path(value: object, field: str) -> PurePosixPath:
@@ -72,11 +74,11 @@ class Manifest:
     protected: dict[str, str]
 
 
-def collect(source: Path) -> Manifest:
+def collect(source: Path, output: Optional[Path] = None) -> Manifest:
     if source.suffix.lower() != ".json":
         return Manifest(source.name, {source.name: source}, {""}, {}, {})
 
-    config = json.loads(source.read_text(encoding="utf-8"))
+    config = read_config(source)
     if not isinstance(config, dict) or set(config) - {"entry", "include", "exclude", "root_constants", "protect"}:
         raise ValueError("expected entry, include and optional exclude, root_constants or protect")
     roots = config.get("root_constants", {})
@@ -120,7 +122,12 @@ def collect(source: Path) -> Manifest:
             raise ValueError(f"missing or unsupported input: {rel}")
 
     for item in includes:
-        visit(root / manifest_path(item, "include"))
+        included = manifest_path(item, "include")
+        if output is not None and output.is_relative_to(root / included):
+            rel = output.relative_to(root)
+            if rel not in excluded and not any(parent in excluded for parent in rel.parents):
+                raise ValueError(f"output is included by the manifest: {rel}")
+        visit(root / included)
     if entry not in files:
         raise ValueError(f"entry is missing from included files: {entry}")
     rules = config.get("protect", {})

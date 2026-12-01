@@ -18,7 +18,7 @@ from targets import MAC_TARGET, TARGETS, container, host_target, image_name, nee
 
 CHECK_IMAGE = r"""
 ['record' => $record, 'key' => $key] = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
-$raw = base64_decode($record['sealed'], true);
+$raw = file_get_contents($argv[1], false, null, $record['offset'], $record['size']);
 $aad = pack('C3', 1, 1, (int) ($record['mode'] === 'DECLARATIONS')) . 'app://bundle/' . $record['name'];
 $image = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', hex2bin($key), OPENSSL_RAW_DATA,
                          substr($raw, 0, 12), substr($raw, 12, 16), $aad);
@@ -108,10 +108,15 @@ if (($argv[1] ?? '') === '--pressure') {
         # Inspect authenticated records before linking. A strings scan of ciphertext
         # would also pass for the former source-encryption format.
         bundle = collect(manifest)
-        archive, runtime = seal_files(bundle, target, project)
+        sealed_dir = work / "sealed"
+        sealed_dir.mkdir()
+        archive, runtime = seal_files(bundle, target, project, sealed_dir)
         assert archive["opcode"] and len(archive["files"]) == len(bundle.protected)
+        offset = 0
         for record in archive["files"]:
-            subprocess.run(["php", "-r", CHECK_IMAGE], input=json.dumps({"record": record, "key": archive["key"]}),
+            record["offset"] = offset
+            offset += record["size"]
+            subprocess.run(["php", "-r", CHECK_IMAGE, sealed_dir / "ciphertext"], input=json.dumps({"record": record, "key": archive["key"]}),
                            text=True, check=True)
 
         # Corrupt metadata must stop the batch once even when the CLI repeats the request.
@@ -161,9 +166,7 @@ if (($argv[1] ?? '') === '--pressure') {
         app = work / "app"
         fallback = work / "source-encrypted"
         for flags in (["--no-opcode"], ["--opcode"], []):
-            with app.open("wb") as output:
-                subprocess.run([ROOT / "packer", "--target=" + target, *flags, manifest], stdout=output, check=True)
-            app.chmod(0o755)
+            subprocess.run([ROOT / "packer", "--target=" + target, *flags, manifest, "-o", app], check=True)
             assert execute(app, "--mode") == (b"source" if flags == ["--no-opcode"] else b"opcode")
             binary = app.read_bytes()
             assert b"PACKER1/" not in binary and b"PACKER-OPCODE1/" not in binary

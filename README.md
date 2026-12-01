@@ -44,9 +44,13 @@ make          # 编译并缓存本机 PHP 运行时（首次耗时几分钟）
 ```sh
 mkdir -p dist
 echo '<?php echo "Hello from PHP " . PHP_VERSION . PHP_EOL;' > dist/hello.php
-./packer dist/hello.php > dist/hello && chmod +x dist/hello
+./packer dist/hello.php -o dist/hello
 ./dist/hello
 ```
+
+`-o PATH` 在输出目录内创建临时文件，链接和校验成功后才原子替换目标，并设置执行权限。发布脚本可以直接重用同一个文件名，打包失败时旧版本仍可执行。输出目录需事先创建。
+
+也支持 `./packer index.php > app && chmod +x app`。使用这种写法时，shell 会在打包开始前截断已有的 `app`。
 
 > 提示：可将 `PACKER="$PWD/packer"` 写入环境变量，方便后续切到任意业务项目目录执行 `"$PACKER"`。
 
@@ -70,11 +74,11 @@ echo '<?php echo "Hello from PHP " . PHP_VERSION . PHP_EOL;' > dist/hello.php
 
 | 构建机 → 部署目标 | 构建运行时 | 打包应用 | 执行方式 |
 | --- | --- | --- | --- |
-| Apple Silicon Mac → Apple Silicon Mac | `make` | `./packer packer.json > app` | 本机 |
-| Linux `x86_64` → Linux `x86_64` | `make` | `./packer packer.json > app` | 本机 |
-| Linux `aarch64` → Linux `aarch64` | `make` | `./packer packer.json > app` | 本机 |
-| Mac / Linux `aarch64` → Linux `x86_64` | `make TARGET=linux/amd64` | `./packer --target=linux/amd64 packer.json > app` | Docker |
-| Mac / Linux `x86_64` → Linux `aarch64` | `make TARGET=linux/arm64` | `./packer --target=linux/arm64 packer.json > app` | Docker |
+| Apple Silicon Mac → Apple Silicon Mac | `make` | `./packer packer.json -o app` | 本机 |
+| Linux `x86_64` → Linux `x86_64` | `make` | `./packer packer.json -o app` | 本机 |
+| Linux `aarch64` → Linux `aarch64` | `make` | `./packer packer.json -o app` | 本机 |
+| Mac / Linux `aarch64` → Linux `x86_64` | `make TARGET=linux/amd64` | `./packer --target=linux/amd64 packer.json -o app` | Docker |
+| Mac / Linux `x86_64` → Linux `aarch64` | `make TARGET=linux/arm64` | `./packer --target=linux/arm64 packer.json -o app` | Docker |
 
 - **运行时缓存**：本机缓存位于 `.build/<平台-架构>/`，Docker 缓存位于对应架构的 Docker 卷。每个目标默认使用最近一次成功 `make` 的构建。
 - **常用构建变量**：
@@ -82,6 +86,28 @@ echo '<?php echo "Hello from PHP " . PHP_VERSION . PHP_EOL;' > dist/hello.php
   - `make init CONFIG=runtime.dev.json` / `make CONFIG=runtime.dev.json`：使用多份运行时配置。
   - `make OPCODE=0`：不构建 PHP 8.4.28 opcode 编译器（用于其他 PHP 版本或无需预编译保护的场景）。
   - `PKG_CONFIG=...`：指定自定义 `pkg-config` 命令（Docker 构建时需在容器内可执行）。
+
+### 多套构建环境的目录约定
+
+同一个 packer 工具目录中，`darwin/arm64` 和 `linux/amd64` 等不同目标各自选择运行时，可以共用工具目录。对同一目标顺序切换配置时，先用 `make CONFIG=...` 选定运行时，完成这次打包后再切换到下一套配置。
+
+**同一目标需要并行使用多套配置时，由调用方分开工具目录。** 例如，同时发布 `linux/amd64` 的 Swoole 服务和普通 CLI，可分别使用 `packer-swoole/` 和 `packer-cli/` 两份工具目录，在各自目录执行 `make` 并调用各自的 `./packer`。本机缓存随工具目录隔离，Docker 缓存卷也按工具目录路径和目标架构区分。仅分开业务项目目录时，如果调用的是同一个 `packer`，仍会共用该目标最近一次成功构建的运行时。
+
+### 清理已编译的运行时
+
+在工具目录执行 `make clean`，会清除**所选目标的全部运行时版本**，包括不同扩展配置、opcode seed 和未完成的构建。默认选择本机平台，也可以显式指定目标：
+
+```sh
+make cleanAll                    # 当前项目所有平台的运行时缓存
+make clean                       # 当前构建机的平台和架构
+make clean TARGET=linux/amd64     # Linux x86_64
+make clean TARGET=linux/arm64     # Linux aarch64
+make clean TARGET=darwin/arm64    # 在 Apple Silicon Mac 上清理 macOS 运行时
+```
+
+同架构本机清理对应的 `.build/<平台-架构>/` 中的运行时；跨平台或跨架构清理当前工具目录对应的 Docker 缓存卷，需要 Docker 在线。Docker 卷被容器占用时，等该目标的构建或打包结束后重试。源码、配置、已打包的程序及 Docker 工具链镜像均可继续使用。下次为该目标打包前，先执行对应的 `make` 或 `make TARGET=平台/架构`。
+
+`make cleanAll` 先清理当前工具目录下三个目标的本地运行时，再清理当前 Docker 环境中属于该工具目录的两个 Linux 缓存卷。未安装 Docker CLI 时，命令完成本地清理并提示已跳过 Docker。若 Docker 已安装但服务不可用，或缓存卷仍被占用，命令返回错误；恢复服务或释放卷后可重复执行。
 
 ---
 
@@ -102,6 +128,8 @@ packer/
 ├── examples/swoole/server.php   # Swoole 服务示例
 └── tests/                       # 单元与集成测试
 ```
+
+`runtime.json` 和 `packer.json` 中每个 JSON 对象的键名必须唯一，重复定义会报出配置文件和键名。例如，多条保护规则应写在同一个 `protect` 对象中。
 
 `runtime.json` 中的路径均相对于该配置文件所在目录，也支持绝对路径。构建器默认从 `--disable-all` 起步，所需扩展按需启用；修改配置后为目标平台重新执行 `make` 即可。
 
@@ -156,7 +184,7 @@ GD 已包含在 `sources/php-8.4.28/ext/gd/` 中，准备好 `libpng` 和 `zlib`
 cd /path/to/my-project
 "$PACKER" init      # 生成最小 packer.json
 mkdir -p dist
-"$PACKER" packer.json > dist/myapp && chmod +x dist/myapp
+"$PACKER" packer.json -o dist/myapp
 ./dist/myapp server start
 ```
 
@@ -178,7 +206,7 @@ mkdir -p dist
 
 - **字面匹配与大小写一致**：路径使用 `/` 分隔，不展开 `*` / `**`；每一级目录与文件名的大小写必须与磁盘完全一致（macOS 打包时也会检查）。
 - **禁止越界与符号链接**：不接受绝对路径、`..` 和收录范围内的符号链接。
-- **避免收录输出文件**：打包结果写向 `stdout`，输出文件必须放在收录范围外（若 `"include": ["."]`，请显式在 `exclude` 中排除 `dist`、`.git`、`.env` 和清单本身；打包器不读取 `.gitignore`）。
+- **避免收录输出文件**：输出文件必须放在收录范围外（若 `"include": ["."]`，请显式在 `exclude` 中排除 `dist`、`.git`、`.env` 和清单本身；打包器不读取 `.gitignore`）。
 - **包内与包外路径**：
   - 包内根目录是只读的 `app://bundle`，包内文件的 `__FILE__` / `__DIR__` 自动带该前缀，`realpath()` 对缺失文件返回 `false`。
   - 需要写入日志、PID、缓存或读取外置配置时，使用 `dirname(PHP_BINARY)`（或通过 `root_constants` 定义为 `BINARY_DIR`）。
@@ -201,7 +229,7 @@ mkdir -p dist
 
 ```sh
 mkdir -p dist
-"$PACKER" packer.json > dist/myapp && chmod +x dist/myapp
+"$PACKER" packer.json -o dist/myapp
 ./dist/myapp
 ```
 
@@ -239,7 +267,7 @@ file_put_contents(RUNNING_ROOT . '/log/app.log', "started\n", FILE_APPEND);
 # 本机构建并运行
 make
 mkdir -p dist
-./packer examples/swoole/server.php > dist/server && chmod +x dist/server
+./packer examples/swoole/server.php -o dist/server
 ./dist/server server start 9501
 # 另一终端验证：curl http://127.0.0.1:9501/
 ```
@@ -248,8 +276,7 @@ mkdir -p dist
 
 ```sh
 make TARGET=linux/amd64
-./packer --target=linux/amd64 examples/swoole/server.php > dist/server-linux-amd64
-chmod +x dist/server-linux-amd64
+./packer --target=linux/amd64 examples/swoole/server.php -o dist/server-linux-amd64
 file dist/server-linux-amd64
 ```
 
@@ -267,7 +294,7 @@ file dist/server-linux-amd64
 composer install -d runtime/protection --no-dev
 make
 mkdir -p dist
-./packer tests/protection/packer.json > dist/protection-probe && chmod +x dist/protection-probe
+./packer tests/protection/packer.json -o dist/protection-probe
 ./dist/protection-probe
 # 预期输出：protection OK
 ```
@@ -299,6 +326,7 @@ mkdir -p dist
 ### Opcode 预编译与 `--no-opcode`
 
 - 清单包含非空 `protect` 规则时，`./packer` 默认使用目标运行时配套的 `opcode-php` 预编译受保护文件，经 AES-256-GCM 加密后嵌入二进制，运行期直接恢复到 OPcache 共享内存执行。
+- 加密器逐个处理文件，直接写入二进制密文；声明视图单独写入临时目录供打包使用。打包时的加密内存主要取决于最大的单个文件，文件索引随文件数增长。
 - 传入 `--no-opcode` 可回退为**源码加密模式**（仍支持 `PRIVATE` / `DECLARATIONS`），适用于非 PHP 8.4.28 运行时（配合 `make OPCODE=0`）。
 - 打包器会自动根据保护文件数量与镜像体积估算 OPcache 配额（最低 10,000 个键、128 MiB 共享内存）；若共享内存耗尽或待重启，首次加载新受保护脚本会明确报错，避免常驻进程反复分配私有内存。
 - 发布产物默认禁用 `dl()`、锁死 `opcache.file_cache` 仅限打包期使用、拆分存放 AES 密钥并在初始化解密上下文后清零临时密钥；macOS 产物自动 `strip -x` 并 ad-hoc 签名，Linux 产物静态链接时剥离符号。

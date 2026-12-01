@@ -1,5 +1,4 @@
 """Inspect the same sealed payload and delivered executable, including an authentication failure."""
-import base64
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from manifest import collect
-from payload import read_section, write_payload
+from payload import read_section, write_payload, write_section
 from targets import host_target
 
 
@@ -31,20 +30,24 @@ class ReleaseTests(unittest.TestCase):
                 read_section(payload, work / "bootstrap")
                 read_section(payload, work / "resources")
                 trailer_offset = payload.tell()
+                read_section(payload, work / "ciphertext")
+                raw = (work / "ciphertext").read_bytes()
                 archive = json.load(payload)
                 record = archive["files"][0]
                 key = bytes.fromhex(archive["key"])
                 link = [sys.executable, ROOT / "runtime/link-payload", runtime]
-                raw = bytearray(base64.b64decode(record["sealed"]))
-                raw[12] ^= 1  # First tag byte follows the 96-bit IV.
+                damaged = bytearray(raw)
+                damaged[12] ^= 1  # First tag byte follows the 96-bit IV.
                 header = bytearray.fromhex(record["aad_header"])
                 header[-1] ^= 1  # Change access mode without changing the authentic ciphertext.
-                for mutation in ({}, {"sealed": base64.b64encode(raw).decode()}, {"aad_header": header.hex()}):
-                    if mutation:
-                        archive["files"][0] = {**record, **mutation}
-                        payload.seek(trailer_offset)
-                        payload.write(json.dumps(archive).encode())
-                        payload.truncate()
+                for ciphertext, aad in ((raw, record["aad_header"]), (damaged, record["aad_header"]), (raw, header.hex())):
+                    mutation = ciphertext != raw or aad != record["aad_header"]
+                    archive["files"][0] = {**record, "aad_header": aad}
+                    payload.seek(trailer_offset)
+                    with write_section(payload):
+                        payload.write(ciphertext)
+                    payload.write(json.dumps(archive).encode())
+                    payload.truncate()
                     payload.seek(0)
                     with app.open("wb") as out:
                         subprocess.run(link, stdin=payload, stdout=out, env={**os.environ, "PACKER_TARGET": target},

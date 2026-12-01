@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-import base64
 import json
 import os
 import shutil
@@ -26,16 +25,20 @@ def protected_index(work, archive):
     declarations = ["static const volatile unsigned char key_mask[32] = {" + ", ".join(map(str, mask)) + "};",
                     "static const unsigned char masked_key[32] = {" + ", ".join(map(str, masked)) + "};",
                     "static const struct protected_file protected_files[] = {"]
-    with (work / "ciphertext").open("wb") as data:
-        for item in sorted(archive["files"], key=lambda f: f["uri"]):
-            raw = base64.b64decode(item["sealed"], validate=True)
-            uri = c_string(item["uri"])
-            header = bytes.fromhex(item["aad_header"])
-            if len(header) != 3:
-                raise ValueError("invalid protection record header")
-            octets = ", ".join(map(str, header))
-            declarations.append(f"    {{{uri}, {{{octets}}}, {data.tell()}, {len(raw)}}},")
-            data.write(raw)
+    offset = 0
+    rows = []
+    for item in archive["files"]:
+        uri = c_string(item["uri"])
+        header = bytes.fromhex(item["aad_header"])
+        length = item["size"]
+        if len(header) != 3 or type(length) is not int or length < 28:
+            raise ValueError("invalid protection record")
+        octets = ", ".join(map(str, header))
+        rows.append((item["uri"], f"    {{{uri}, {{{octets}}}, {offset}, {length}}},"))
+        offset += length
+    if offset != (work / "ciphertext").stat().st_size:
+        raise ValueError("invalid ciphertext length")
+    declarations.extend(row for _, row in sorted(rows))
     declarations.append("};")
     (work / "protected-index.inc").write_text("\n".join(declarations))
 
@@ -49,14 +52,14 @@ def link():
         work = Path(tmp)
         read_section(sys.stdin.buffer, work / "payload")
         read_section(sys.stdin.buffer, work / "resources")
-        trailer = sys.stdin.buffer.read()
         symbols = [("packer_bootstrap", "payload"), ("packer_resources", "resources")]
         make = ["make", "-s", "-f", "Makefile", "-f", ROOT / "runtime/link.mk"]
         objects = [work / "main.o", work / "payload.o"]
         main_flags = ["-DPACKER_RESOURCES"]
         make.append(f"PACKER_WORK={work}")
-        if trailer:
-            archive = json.loads(trailer)
+        if sys.stdin.buffer.peek(1):
+            read_section(sys.stdin.buffer, work / "ciphertext")
+            archive = json.load(sys.stdin.buffer)
             protected_index(work, archive)
             if archive.get("opcode"):
                 # Configure numeric strings as literals in the generated launcher header.
