@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 from manifest import collect
 from payload import read_section, write_payload
-from targets import MAC_TARGET, container, host_target, image_name
+from targets import host_target
 
 
 class ReleaseTests(unittest.TestCase):
@@ -35,11 +35,6 @@ class ReleaseTests(unittest.TestCase):
                 record = archive["files"][0]
                 key = bytes.fromhex(archive["key"])
                 link = [sys.executable, ROOT / "runtime/link-payload", runtime]
-                run = [app]
-                if target != MAC_TARGET:
-                    link = container(target, ["python3", *link[1:]])
-                    run = ["docker", "run", "--rm", "--platform", target, "--network=none",
-                           "-v", f"{app}:/app:ro", image_name(target), "/app"]
                 raw = bytearray(base64.b64decode(record["sealed"]))
                 raw[12] ^= 1  # First tag byte follows the 96-bit IV.
                 header = bytearray.fromhex(record["aad_header"])
@@ -57,7 +52,7 @@ class ReleaseTests(unittest.TestCase):
                     binary = app.read_bytes()
                     self.assertFalse(key in binary or key.hex().encode() in binary, "embedded raw package key")
                     app.chmod(0o755)
-                    result = subprocess.run(run, capture_output=True)
+                    result = subprocess.run([app], capture_output=True)
                     if mutation:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertIn(b"Protected file authentication failed", result.stdout + result.stderr)

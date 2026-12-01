@@ -83,7 +83,7 @@ def run_server(app):
 
 def exercise_swoole(target):
     sys.path.insert(0, str(ROOT / "runtime"))
-    from targets import MAC_TARGET, image_name
+    from targets import image_name, needs_container
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp).resolve()
         app = work / "app"
@@ -92,7 +92,7 @@ def exercise_swoole(target):
                 subprocess.run([ROOT / "packer", "--target=" + target, *flags, ROOT / "tests/swoole/packer.json"],
                                stdout=output, check=True)
             app.chmod(0o755)
-            if target == MAC_TARGET:
+            if not needs_container(target):
                 run_server(app)
             else:
                 subprocess.run(["docker", "run", "--rm", "--network=none", "--platform", target,

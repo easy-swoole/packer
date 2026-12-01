@@ -21,19 +21,28 @@ RUNTIME_ABI = "bundle-resources-5"
 
 
 def cache_dir(target: str) -> Path:
-    return ROOT / ".build/darwin-arm64" if target == MAC_TARGET else CACHE
+    if target in LINUX_TARGETS and os.environ.get("PACKER_DOCKER_CACHE") == "1":
+        return CACHE
+    return ROOT / ".build" / target.replace("/", "-")
 
 
-def check_native_host() -> None:
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise ValueError(f"{MAC_TARGET} requires an Apple Silicon macOS build host")
-
-
-def host_target() -> str:
+def _host_platform() -> str:
     system = platform.system().lower()
     machine = platform.machine().lower()
     arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    target = f"{system}/{arch}"
+    return f"{system}/{arch}"
+
+
+def needs_container(target: str) -> bool:
+    if target == _host_platform():
+        return False
+    if target == MAC_TARGET:
+        raise ValueError(f"{MAC_TARGET} requires an Apple Silicon macOS build host")
+    return True
+
+
+def host_target() -> str:
+    target = _host_platform()
     if target not in TARGETS:
         raise ValueError(f"unsupported native target {target}; specify a supported target explicitly")
     return target
@@ -81,7 +90,7 @@ def container(target: str, args: Sequence[Union[str, Path]], mounts: Sequence[Pa
         if not images.strip() or volume not in volumes.splitlines():
             raise ValueError(f"missing build environment for {target}; run make TARGET={target}")
     cmd = ["docker", "run", "--pull=never", "--rm", "-i", "--platform", target, "--network=none",
-           "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PACKER_TARGET={target}",
+           "-e", "PACKER_DOCKER_CACHE=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PACKER_TARGET={target}",
            "-v", f"{volume}:{CACHE}" + ("" if writing else ":ro")]
     # Commands refer to tools in the Linux image or mounted build sources.
     cmd.extend(["-e", "PKG_CONFIG=" + (os.environ.get("PKG_CONFIG") or "pkg-config --static")])

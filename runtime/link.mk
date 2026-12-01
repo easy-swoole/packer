@@ -19,7 +19,7 @@ packer-link:
 else
 # Use the C++ driver for C++ extensions. A missing static archive must fail the link.
 packer-link:
-	g++ -static -no-pie -s $(LDFLAGS) $(EXTRA_LDFLAGS_PROGRAM) $(PACKER_OBJECTS) \
+	$(or $(CXX),g++) -static -no-pie -s $(LDFLAGS) $(EXTRA_LDFLAGS_PROGRAM) $(PACKER_OBJECTS) \
 	    $(PHP_GLOBAL_OBJS:.lo=.o) $(PHP_BINARY_OBJS:.lo=.o) $(PHP_CLI_OBJS:.lo=.o) \
 	    -Wl,--start-group $(EXTRA_LIBS) $(ZEND_EXTRA_LIBS) -Wl,--end-group -o $(SAPI_CLI_PATH)
 endif

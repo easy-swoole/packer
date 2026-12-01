@@ -19,8 +19,8 @@ ROOT = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
 from patch_php import patch_php
-from targets import (LINUX_TARGETS, MAC_TARGET, TARGETS, RUNTIME_ABI, cache_dir, check_native_host,
-                     container, prepare_toolchain, host_target, verify_executable)
+from targets import (LINUX_TARGETS, RUNTIME_ABI, TARGETS, cache_dir, container, host_target,
+                     needs_container, prepare_toolchain, verify_executable)
 IGNORE = shutil.ignore_patterns(".git")
 
 
@@ -75,9 +75,12 @@ def fingerprint(php, extensions, flags, opcode, opcode_seed=None):
     env = {k: os.getenv(k) for k in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
                                       "LIBS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PACKER_IMAGE_ID")}
     toolchain = [platform.system(), platform.machine()]
+    commands = [shlex.split(os.getenv("CC") or "cc") + ["--version"]]
     if platform.system() == "Darwin":
-        toolchain += [subprocess.check_output(cmd, text=True).strip() for cmd in
-                      [shlex.split(os.getenv("CC") or "cc") + ["--version"], ["xcrun", "--show-sdk-path"]]]
+        commands.append(["xcrun", "--show-sdk-path"])
+    else:
+        commands.append(shlex.split(os.getenv("CXX") or "g++") + ["--version"])
+    toolchain.extend(subprocess.check_output(cmd, text=True).strip() for cmd in commands)
     digest.update(json.dumps([RUNTIME_ABI, flags, env, toolchain, opcode_seed]).encode())
     for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc", ROOT / "runtime/resources.inc",
                  ROOT / "runtime/patch_php.py", ROOT / "runtime/opcode_map.py", ROOT / "runtime/packer_internal.h"]:
@@ -206,13 +209,12 @@ if __name__ == "__main__":
         else:
             opcode_seed = None
         config = args.config.resolve()
-        if args.target == MAC_TARGET:
-            check_native_host()
-            build(config, MAC_TARGET, args.opcode, opcode_seed=opcode_seed)
-        elif args.inside_builder:
-            flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
-            os.environ.update(CFLAGS=flags, CXXFLAGS=flags)
-            os.environ.setdefault("PKG_CONFIG", "pkg-config --static")
+        if args.inside_builder or not needs_container(args.target):
+            if args.target in LINUX_TARGETS:
+                flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
+                os.environ.setdefault("CFLAGS", flags)
+                os.environ.setdefault("CXXFLAGS", flags)
+                os.environ.setdefault("PKG_CONFIG", "pkg-config --static")
             build(config, args.target, args.opcode, opcode_seed=opcode_seed)
         else:
             php, extensions, _ = settings(config, args.opcode, opcode_seed)

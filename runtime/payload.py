@@ -13,7 +13,7 @@ from typing import BinaryIO, Iterator, Optional
 
 from manifest import Manifest, ROOT_EXPRESSIONS
 from precompile import compile_files
-from targets import MAC_TARGET, ROOT, container
+from targets import ROOT, container, needs_container
 
 SECTION_LENGTH = Struct(">Q")
 
@@ -55,7 +55,7 @@ def seal_files(manifest: Manifest, opcode_target: Optional[str], project: Path) 
     with tempfile.TemporaryDirectory(prefix="packer-images-") as tmp:
         if opcode_target:
             output = Path(tmp).resolve()
-            if opcode_target == MAC_TARGET:
+            if not needs_container(opcode_target):
                 compiled = compile_files(inputs, opcode_target, output)
             else:
                 cmd = container(opcode_target, ["python3", ROOT / "runtime/precompile.py", "/packer-output"],

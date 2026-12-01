@@ -42,6 +42,8 @@ def protected_index(work, archive):
 
 def link():
     target = os.environ["PACKER_TARGET"]
+    if target != MAC_TARGET:
+        os.environ.setdefault("PKG_CONFIG", "pkg-config --static")
     runtime = Path(sys.argv[1]) if len(sys.argv) == 2 else runtime_dir(target)
     with tempfile.TemporaryDirectory(prefix="packer-", dir="/tmp") as tmp:
         work = Path(tmp)

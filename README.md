@@ -15,13 +15,13 @@ PHP packer 是一个从源码构建的 PHP CLI 应用打包工具。你选定 PH
 | 阶段 | 使用的技术 | 实际做了什么 |
 | --- | --- | --- |
 | 构建运行时 | Make、Python 3、php-src、Autoconf、C/C++ 工具链 | `make` 调用 `build-runtime`，把 PHP 和外部扩展源码复制到构建目录，运行 `buildconf`（按需）和 `configure`，编译并缓存指定平台的 PHP CLI 与扩展目标文件。 |
-| 打包应用 | Python 3、汇编 `.incbin`、原生链接器 | `packer` 按脚本或清单收录文件，把启动代码和应用数据嵌入目标文件，再与 C 启动器、已有运行时链接。macOS 生成 Mach-O，Linux 在 Docker 的 Alpine/musl 工具链中生成静态 ELF。 |
+| 打包应用 | Python 3、汇编 `.incbin`、原生链接器 | `packer` 按脚本或清单收录文件，把启动代码和应用数据嵌入目标文件，再与 C 启动器、已有运行时链接。macOS 生成 Mach-O，Linux 同架构使用本机工具链，跨平台使用 Docker 的 Alpine/musl 工具链，两条路径都生成静态 ELF。 |
 | 执行入口 | C 启动器、PHP CLI、PHP stream wrapper | 启动器调用内嵌的 PHP CLI，注册只读的 `app://bundle/`，通过 `require` 执行入口并传入命令行参数。包内 PHP 文件在内存中加载。 |
 | 可选的源码保护 | OPcache、OpenSSL AES-256-GCM、nikic/php-parser | 默认用目标运行时预编译受保护的文件，加密编译结果。执行时在内存中恢复 opcode，交给 Zend VM。需要供扫描器读取的声明由 PHP 解析器在打包时生成。 |
 
 工具直接使用 php-src 的 CLI，不依赖 phpmicro。`make` 准备的是**可供链接的运行时**，最终交付给用户的应用二进制由 `packer` 生成。
 
-**构建和打包 Linux 目标需要 Docker。** 在 Apple Silicon Mac 上生成 macOS 应用时，全程使用本机工具链。交付后，macOS 和 Linux 目标机都可以直接运行产物，无需安装 Docker。
+**同平台、同架构的构建和打包直接使用本机工具链，无需 Docker。** 这适用于 Apple Silicon Mac、Linux x86_64 和 Linux aarch64，包括带 `protect` 的打包。从 Mac 打 Linux 包、从 Linux 打另一种 Linux 架构的包时使用 Docker。交付后的程序可以直接在目标机运行。
 
 普通 `make` 会同时构建该目标的 opcode 编译器（当前适配 PHP 8.4.28）。只需要传统运行时或使用其他 PHP 版本时，可以指定 `make OPCODE=0`。
 
@@ -36,7 +36,8 @@ PHP packer 是一个从源码构建的 PHP CLI 应用打包工具。你选定 PH
 | 构建目标 | 系统依赖放在哪里 |
 | --- | --- |
 | Apple Silicon macOS | 在 Mac 上安装 Xcode Command Line Tools、autoconf、pkg-config 和扩展需要的开发库。使用源码保护时需要 OpenSSL；启用 GD 时需要 libpng 和 zlib。头文件和库需要能被本机编译器、pkg-config 找到。 |
-| Linux amd64 / arm64 | 在 Mac 上启动支持对应架构的 Docker Desktop。Linux 编译器、开发包和静态库由 `runtime/Dockerfile` 安装在镜像里。新增扩展依赖其他系统库时，把相应开发包和静态库加到该文件，再执行目标平台的构建命令。首次准备镜像需要联网。 |
+| Linux 本机，同架构 | 在构建机安装 C/C++ 编译及静态链接工具（默认 cc 和 g++）、binutils（含 readelf）、pkg-config、autoconf、bison 和 re2c。准备本机 libc、C++ 运行库及所选扩展所需的开发头文件和静态库；打保护包还需要静态 libcrypto 和带 OpenSSL 扩展的宿主 PHP CLI。 |
+| 跨平台或跨架构生成 Linux 包 | 启动支持目标架构的 Docker，在 Mac 上可使用 Docker Desktop。Linux 编译器、开发包和静态库由 `runtime/Dockerfile` 安装在镜像里。新增扩展依赖其他系统库时，把相应开发包和静态库加到该文件，再执行目标平台的构建命令。首次准备镜像需要联网。 |
 
 ### 2. 放置 PHP 源码、扩展源码和应用依赖
 
@@ -126,17 +127,32 @@ GD 源码随 PHP 提供，位于 `sources/php-8.4.28/ext/gd/`。在目标工具�
 
 ### 4. 为目标平台编译运行时
 
-在 Mac 上开发时，运行 `make` 即可准备本机环境。向 CentOS Stream 发布前，先在服务器上用 `uname -m` 确认架构，再在构建机上选择对应目标。
+在构建机上运行 `make` 和 `./packer` 时，两者都默认选择本机平台。要给另一台机器发布，先用 `uname -m` 确认部署机架构，再按下表选择命令。表中的 `packer.json` 可替换为应用清单的路径，打包结果写到标准输出。
 
-| 目标 | 在工具目录编译运行时 | 打包时选择 |
-| --- | --- | --- |
-| 本机 Apple Silicon Mac | `make` 或 `make TARGET=darwin/arm64` | 省略目标或 `--target=darwin/arm64` |
-| CentOS Stream，`uname -m` 为 `x86_64` | `make TARGET=linux/amd64` | `--target=linux/amd64` |
-| CentOS Stream，`uname -m` 为 `aarch64` | `make TARGET=linux/arm64` | `--target=linux/arm64` |
+| 构建机 → 部署目标 | 编译运行时 | 打包应用 | 执行环境 |
+| --- | --- | --- | --- |
+| Apple Silicon Mac → Apple Silicon Mac | `make` | `./packer packer.json > app` | 本机 |
+| Linux x86_64 → Linux x86_64 | `make` | `./packer packer.json > app` | 本机 |
+| Linux aarch64 → Linux aarch64 | `make` | `./packer packer.json > app` | 本机 |
+| Mac 或 Linux aarch64 → Linux x86_64 | `make TARGET=linux/amd64` | `./packer --target=linux/amd64 packer.json > app` | Docker |
+| Mac 或 Linux x86_64 → Linux aarch64 | `make TARGET=linux/arm64` | `./packer --target=linux/arm64 packer.json > app` | Docker |
 
-看到 `Built runtime for <目标>` 表示运行时已就绪。macOS 缓存位于 `.build/darwin-arm64/`，Linux 缓存位于对应架构的 Docker 卷。每个目标使用最近一次成功构建选中的配置。更换 PHP、扩展或编译参数后，为相应目标重新执行 `make`。只修改应用代码或保护规则时，重新运行 `packer` 即可。
+显式指定与本机相同的目标也会使用本机工具链。例如，在 x86_64 CentOS Stream 上执行 `make TARGET=linux/amd64`，效果与 `make` 相同。
 
-需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。使用自定义 `pkg-config` 时，在执行 `make` 和 `./packer` 的环境中设置 `PKG_CONFIG`；Linux 目标使用的命令需要在构建容器内可执行。
+看到 `Built runtime for <目标>` 表示运行时已就绪。本机缓存位于工具目录的 `.build/darwin-arm64/`、`.build/linux-amd64/` 或 `.build/linux-arm64/`。通过 Docker 构建的 Linux 运行时继续保存在对应架构的 Docker 卷中。每个目标使用最近一次成功构建选中的配置。更换 PHP、扩展或编译参数后，为相应目标重新执行 `make`。只修改应用代码或保护规则时，重新运行 `packer` 即可。
+
+需要多份配置时，用 `make init CONFIG=runtime.dev.json` 生成另一份模板，再用 `make CONFIG=runtime.dev.json TARGET=linux/amd64` 指定配置和目标。可通过 `JOBS=4 make` 设置并行编译数。使用自定义 `pkg-config` 时，在执行 `make` 和 `./packer` 的环境中设置 `PKG_CONFIG`；本机构建时该命令需要在本机可执行，使用 Docker 时需要在构建容器内可执行。
+
+**在 Linux 构建机上打同架构的包。** 准备好 `runtime.json` 和工具链后，在工具目录执行下面的命令。项目清单包含 `protect` 时，打包器在本机运行该运行时配套的 `opcode-php`；使用 `DECLARATIONS` 时，先安装后文说明的声明解析器。
+
+```sh
+make
+mkdir -p dist
+./packer /path/to/project/packer.json > dist/myapp && chmod +x dist/myapp
+./dist/myapp
+```
+
+如果 `./packer` 提示目标运行时缺失或过期，请在这台构建机的工具目录执行提示中的 `make TARGET=…`，再重新打包。本机与 Docker 各自维护运行时缓存。Linux 本机缺少静态库时，需要在构建机补齐对应依赖后重试。
 
 ## packer.json 应用清单
 
@@ -205,7 +221,7 @@ file_put_contents(RUNNING_ROOT . '/log/app.log', "started\n", FILE_APPEND);
 
 ## 示例一：打包并部署 Swoole HTTP 服务
 
-先按[从本地源码启用 Swoole](#从本地源码启用-swoole) 配置 `runtime.json`，然后在工具目录构建并启动示例服务。
+先按[从本地源码启用 Swoole](#从本地源码启用-swoole) 配置 `runtime.json`。在 Apple Silicon Mac 或 Linux 上，以下命令会构建并启动本机架构的服务。在与部署机同架构的 Linux 构建机上，生成的 `dist/server` 就是可交付的静态 ELF。
 
 ```sh
 make
@@ -216,7 +232,7 @@ mkdir -p dist
 
 服务监听本机回环地址。在另一个终端执行 `curl http://127.0.0.1:9501/`，响应会给出实际运行的 PHP 和 Swoole 版本。命令行参数会传给 PHP 入口。
 
-为 x86_64 CentOS Stream 发布时，先在 Mac 上启动 Docker，再在工具目录执行以下两步。`make` 在容器中编译并缓存 Linux 运行时，`packer` 在容器中把应用与该运行时链接成最终文件。即使运行时已经缓存，每次为 Linux 打包仍需要 Docker。
+如果构建机是 Mac，部署机是 x86_64 CentOS Stream，先启动 Docker，再在工具目录执行以下命令。`make` 在容器中编译并缓存 Linux 运行时，`packer` 在容器中把应用与该运行时链接成最终文件。从 Mac 打 Linux 包时，即使运行时已经缓存，每次打包仍需要 Docker。
 
 ```sh
 make TARGET=linux/amd64          # 首次构建或更改运行时配置后执行
@@ -287,7 +303,7 @@ composer install -d runtime/protection --no-dev
 }
 ```
 
-**打包并验证。** 以下命令在 Apple Silicon Mac 的工具目录执行。清单含有保护规则，先用 PHP 8.4.28 源码准备支持 opcode 的运行时。
+**打包并验证。** 以下命令适用于 Apple Silicon Mac、x86_64 Linux 和 aarch64 Linux。在工具目录执行 `make`，用 PHP 8.4.28 构建本机运行时及配套的 opcode 编译器。随后打包和执行受保护的示例，全程无需 Docker。
 
 ```sh
 make
@@ -316,7 +332,7 @@ mkdir -p dist
 | 情况 | 打包行为 |
 | --- | --- |
 | PHP 8.4.28，`darwin/arm64`、`linux/amd64` 或 `linux/arm64` | 用 `make TARGET=平台/架构` 准备运行时，再用 `./packer --target=平台/架构 packer.json > app` 打包。同一目标的编译器和链接器使用同一个运行时构建。 |
-| 当前目标尚未构建，或上一次用 `OPCODE=0` 构建 | 按错误提示为目标重新执行 `make`。Linux 的编译器在目标架构的 Docker 容器中运行。 |
+| 当前目标尚未构建，或上一次用 `OPCODE=0` 构建 | 按错误提示为目标重新执行 `make`。同架构 Linux 构建机直接运行目标编译器，跨平台或跨架构时在 Docker 中运行。 |
 | 其他 PHP 版本 | 当前 opcode 加载器只适配 PHP 8.4.28。可用 `make OPCODE=0 TARGET=平台/架构` 构建，再显式使用 `./packer --no-opcode --target=平台/架构 packer.json > app` 做源码加密。 |
 
 `--no-opcode` 仍执行 `PRIVATE` 和 `DECLARATIONS` 的保护规则，运行时会解密 PHP 文本并编译。默认的 opcode 路径则直接恢复编译结果，其中包含字面量和反射元数据。两种路径都允许分析业务逻辑。
@@ -365,7 +381,7 @@ PACKER_TEST_OTHER_VM=".build/darwin-arm64/$first_runtime" python3 -m unittest di
 
 ```sh
 python3 tests/test_swoole.py --target=darwin/arm64
-# Linux 示例，在相应工具链容器内运行服务和 HTTP 客户端
+# Linux 示例：同架构在本机测试，跨平台或跨架构在 Docker 中测试
 python3 tests/test_swoole.py --target=linux/amd64
 ```
 

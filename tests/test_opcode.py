@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
 from manifest import collect
 from payload import seal_files
-from targets import MAC_TARGET, TARGETS, container, host_target, image_name
+from targets import MAC_TARGET, TARGETS, container, host_target, image_name, needs_container
 
 
 CHECK_IMAGE = r"""
@@ -119,7 +119,7 @@ if (($argv[1] ?? '') === '--pressure') {
         queue.mkdir()
         (queue / "0.json").write_text("{")
         cmd = [Path(runtime) / "opcode-php", "-n", "--repeat=4", ROOT / "runtime/opcode/compile.php"]
-        if target == MAC_TARGET:
+        if not needs_container(target):
             cmd.append(queue)
         else:
             cmd = container(target, [*cmd, "/packer-output"], opcode_output=queue)
@@ -128,7 +128,7 @@ if (($argv[1] ?? '') === '--pressure') {
         assert (queue / "failed").exists() and not (queue / "digests").exists()
 
         def execute(app, *arguments):
-            if target == MAC_TARGET:
+            if not needs_container(target):
                 return subprocess.check_output([app, *arguments], cwd=work)
             return subprocess.check_output(["docker", "run", "--rm", "--network=none", "--platform", target,
                                             "-v", f"{work}:/test:ro", image_name(target), f"/test/{app.name}", *arguments])
@@ -175,8 +175,11 @@ if (($argv[1] ?? '') === '--pressure') {
                              "packer_cached_opcodes", "packer_activate_script", "packer_php_main", "packer_set_resources"):
                     assert not any(line.endswith(" _" + name) for line in symbols.splitlines()), name
             else:
-                sections = subprocess.check_output(["docker", "run", "--rm", "--network=none", "--platform", target,
-                                                    "-v", f"{app}:/app:ro", image_name(target), "readelf", "-SW", "/app"])
+                inspect = ["readelf", "-SW", app]
+                if needs_container(target):
+                    inspect = ["docker", "run", "--rm", "--network=none", "--platform", target,
+                               "-v", f"{app}:/app:ro", image_name(target), "readelf", "-SW", "/app"]
+                sections = subprocess.check_output(inspect)
                 assert b".symtab" not in sections
             if flags == ["--no-opcode"]:
                 app.rename(fallback)

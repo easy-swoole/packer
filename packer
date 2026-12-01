@@ -12,7 +12,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "runtime"))
 from manifest import check_spelling, collect
 from payload import write_payload
-from targets import MAC_TARGET, TARGETS, check_native_host, container, host_target, runtime_dir
+from targets import TARGETS, container, host_target, needs_container, runtime_dir
 
 
 def pack(source, target, opcode=None):
@@ -22,8 +22,7 @@ def pack(source, target, opcode=None):
     if opcode and not manifest.protected:
         raise ValueError("--opcode requires a manifest with protected PHP files")
     linker = ROOT / "runtime/link-payload"
-    if target == MAC_TARGET:
-        check_native_host()
+    if not needs_container(target):
         runtime_dir(target)
         cmd = [sys.executable, linker]
     else:
