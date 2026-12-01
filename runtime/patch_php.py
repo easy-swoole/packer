@@ -1,9 +1,12 @@
 """Apply packer hooks to a private php-src working tree."""
+from __future__ import annotations
+
 from pathlib import Path
 import re
 import shutil
 import subprocess
 
+from opcode_map import randomize_opcode_tables
 from targets import ROOT
 
 
@@ -29,8 +32,10 @@ def prepare_opcode_sources(work: Path) -> None:
         target.write((ROOT / "runtime/opcode/restore.inc").read_text())
 
 
-def patch_php(work: Path, opcode: bool) -> None:
+def patch_php(work: Path, opcode: bool, opcode_seed: str | None = None) -> None:
     shutil.copyfile(ROOT / "runtime/packer_internal.h", work / "main/packer_internal.h")
+    if opcode_seed:
+        randomize_opcode_tables(work, opcode_seed)
     if opcode:
         prepare_opcode_sources(work)
 

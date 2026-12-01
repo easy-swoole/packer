@@ -329,6 +329,36 @@ mkdir -p dist
 
 准备好本机运行时与声明解析器后，运行 `python3 -m unittest discover -s tests` 可统一执行路径、载荷格式、链接工具配置和本机端到端测试。单独运行 `python3 tests/test_opcode.py`（Linux 目标加 `--target=linux/amd64` 或 `--target=linux/arm64`）可以检查加密记录中的 OPcache 格式，以及移除测试项目源码后的 Composer 类加载、相对路径、反射、声明扫描、方法执行和反复 `include` 的内存占用。加 `--pressure` 会额外运行共享缓存容量不足时的回归测试。
 
+### 随机化 Opcode 映射表
+
+普通 `make` 使用标准 Zend opcode 编号。`make random-opcode` 在构建运行时重排编号；目前仅支持 PHP 8.4.28，指定 `OPCODE=0` 时也有此限制。其他 PHP 版本可以使用标准编号，通过 `make OPCODE=0` 构建。
+
+```sh
+# 随机生成新的种子并构建本机运行时（终端会打印本次使用的 Opcode seed）
+make random-opcode
+
+# 指定同一 seed，在本机和 Linux 目标复现映射
+make random-opcode OPCODE_SEED=release-a
+make random-opcode TARGET=linux/amd64 OPCODE_SEED=release-a
+```
+
+构建器会在私有工作副本中通过纯 Python（无需 PHP 解释器、也不修改 `sources/` 下的原始源码）完成以下变换，并重新编译该目标的运行时与配套 `opcode-php` 编译器：
+
+- 在 `0..ZEND_VM_LAST_OPCODE` 范围内按 `OPCODE_SEED` 做确定性重排，固定 `ZEND_NOP = 0` 并保持 PHP 引擎与优化器依赖的连续指令族内部偏移不变；
+- 同步重写 `Zend/zend_vm_opcodes.h`、`Zend/zend_vm_opcodes.c` 与 `Zend/zend_vm_execute.h` 的分发表，指令名、标志和处理器与新编号对应，诊断工具仍可按名称查询指令；
+- 将 `OPCODE_SEED` 纳入运行时缓存指纹，标准构建与不同种子的随机构建各自独立缓存；构建期探针会自动验证算术、空合并、自增、无栈帧内置函数、闭包和异常等指令。
+
+构建完成后，像平常一样执行 `./packer` 即可，打包器会自动使用同一运行时内的 `opcode-php` 预编译并链接。Zend 将最终映射表的 SHA-256 摘要纳入 OPcache 兼容 ID，加载器会在执行前拒绝使用不同映射编译的镜像。相同 seed 可在相同版本的映射算法和 php-src 上复现编号；镜像仍须与目标平台及运行时配置匹配。发行产物保留 opcode 名称，映射可从二进制中读取。更新后请为需要的目标重新构建运行时。
+
+在 Apple Silicon Mac 的工具目录执行下面的回归。它使用相同的 PHP 和扩展配置，验证两份运行时各自执行成功、交叉加载被拒绝，以及 Zend 按名称查询指令时返回正确编号。
+
+```sh
+make random-opcode OPCODE_SEED=test-a
+first_runtime=$(cat .build/darwin-arm64/runtime.ready)
+make random-opcode OPCODE_SEED=test-b
+PACKER_TEST_OTHER_VM=".build/darwin-arm64/$first_runtime" python3 -m unittest discover -s tests -p test_opcode_map.py
+```
+
 ### Swoole 多进程与 reload 回归
 
 为要测试的目标构建启用 Swoole 和 opcode 的运行时，并安装上文的声明解析器。然后从工具目录执行下列命令，目标参数与构建时一致。
@@ -341,4 +371,4 @@ python3 tests/test_swoole.py --target=linux/amd64
 
 测试分别打包默认 opcode 和 `--no-opcode` 两个版本。每次启动两个 worker，各自在 `WorkerStart` 首次加载受保护的控制器。客户端访问两个 worker，然后向 master 发送 `SIGUSR1`，等待 reload 完成并再次请求。它会核对 master PID、两个新 worker 的 PID、方法返回值和正常关闭。要将此项加入统一测试，可执行 `PACKER_TEST_SWOOLE=darwin/arm64 python3 -m unittest discover -s tests`，按实际目标替换平台值。
 
-**可选的二次开发。** 开源版使用标准 Zend opcode。若需要进一步提高逆向分析成本，可以在自己的分支中对受保护方法做 opcode 指令插花，或定制 Zend VM。Hook 已有指令时要考虑同一进程中其他 PHP 代码的执行开销。新增私有指令时需要让编译器生成该指令，并由配套的 VM 实现其语义。采用私有指令的发行版应校验包与运行时的指令版本，并测试业务行为和性能。
+**可选的二次开发。** 默认 `make` 使用标准 Zend opcode，`make random-opcode` 提供内置的指令编号随机化。若需要进一步提高逆向分析成本，可以在自己的分支中对受保护方法做 opcode 指令插花，或新增自定义私有指令。Hook 已有指令时要考虑同一进程中其他 PHP 代码的执行开销。新增私有指令时需要让编译器生成该指令，并由配套的 VM 实现其语义。采用私有指令的发行版应校验包与运行时的指令版本，并测试业务行为和性能。

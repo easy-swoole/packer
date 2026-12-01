@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -41,11 +42,15 @@ def configure_args(spec, field):
     return args.copy()
 
 
-def settings(config):
+def settings(config, opcode, opcode_seed):
     data = json.loads(config.read_text())
     if not isinstance(data, dict) or data.keys() - {"php", "extensions", "configure"}:
         raise ValueError("expected php, extensions and configure in the runtime config")
     php = source_dir(config.parent, data.get("php"), "sapi/cli/php_cli.c")
+    if opcode or opcode_seed is not None:
+        if "#define PHP_VERSION_ID 80428" not in (php / "main/php_version.h").read_text().splitlines():
+            raise ValueError("opcode compilation and VM randomization require PHP 8.4.28; "
+                             "for other versions use make OPCODE=0 without an opcode seed")
     flags = configure_args(data, "configure")
     ext = data.get("extensions", {})
     if not isinstance(ext, dict):
@@ -65,7 +70,7 @@ def settings(config):
     return php, sources, flags
 
 
-def fingerprint(php, extensions, flags, opcode):
+def fingerprint(php, extensions, flags, opcode, opcode_seed=None):
     digest = hashlib.sha256()
     env = {k: os.getenv(k) for k in ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS",
                                       "LIBS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PACKER_IMAGE_ID")}
@@ -73,9 +78,9 @@ def fingerprint(php, extensions, flags, opcode):
     if platform.system() == "Darwin":
         toolchain += [subprocess.check_output(cmd, text=True).strip() for cmd in
                       [shlex.split(os.getenv("CC") or "cc") + ["--version"], ["xcrun", "--show-sdk-path"]]]
-    digest.update(json.dumps([RUNTIME_ABI, flags, env, toolchain]).encode())
+    digest.update(json.dumps([RUNTIME_ABI, flags, env, toolchain, opcode_seed]).encode())
     for path in [Path(__file__), ROOT / "runtime/link.mk", ROOT / "runtime/main.c", ROOT / "runtime/realpath.inc", ROOT / "runtime/resources.inc",
-                 ROOT / "runtime/patch_php.py", ROOT / "runtime/packer_internal.h"]:
+                 ROOT / "runtime/patch_php.py", ROOT / "runtime/opcode_map.py", ROOT / "runtime/packer_internal.h"]:
         digest.update(path.read_bytes())
     if opcode:
         for path in sorted((ROOT / "runtime/opcode").glob("*.inc")) + [ROOT / "runtime/opcode/link.mk", ROOT / "runtime/opcode/file-cache.patch"]:
@@ -103,12 +108,12 @@ def fingerprint(php, extensions, flags, opcode):
     return digest.hexdigest()[:24]
 
 
-def compile_runtime(work, php, extensions, flags, opcode, target):
+def compile_runtime(work, php, extensions, flags, opcode, target, opcode_seed=None):
     shutil.copytree(php, work, dirs_exist_ok=True, ignore=IGNORE)
     for name, source in extensions.items():
         shutil.copytree(source, work / "ext" / name, ignore=IGNORE)
 
-    patch_php(work, opcode)
+    patch_php(work, opcode, opcode_seed=opcode_seed)
     if extensions or not (work / "configure").exists():
         subprocess.run(["./buildconf", "--force"], cwd=work, check=True)
     subprocess.run(["./configure", "--enable-option-checking=fatal", "--disable-all", "--enable-cli",
@@ -125,6 +130,14 @@ def compile_runtime(work, php, extensions, flags, opcode, target):
         probe = Path(tmp)
         checks = "".join(f"if (!extension_loaded('{name}')) {{fwrite(STDERR, 'Missing {name}');exit(1);}}"
                          for name in extensions)
+        if opcode_seed:
+            # Exercise binary ops, coalescing fetch-is, post-inc, frameless icalls, closures and exceptions.
+            checks += ("$fn = static fn(int $a, int $b): int => (($a + $b) * ($a - $b)) + (2 ** 3);"
+                       "$arr = ['k' => 'packer']; $n = 1; $n++;"
+                       "$ok = $fn(5, 2) === 29 && $n === 2 && ($arr['k'] ?? '') === 'packer' && ($arr['m'] ?? 'x') === 'x'"
+                       " && strlen($arr['k']) === 6 && is_array($arr) && in_array('packer', $arr, true);"
+                       "try { throw new RuntimeException('vm'); } catch (RuntimeException $e) { $ok = $ok && $e->getMessage() === 'vm'; }"
+                       "if (!$ok) { fwrite(STDERR, 'Randomized VM probe failed'); exit(1); }")
         checks += "echo 'PHP ', PHP_VERSION, PHP_EOL;"
         (probe / "probe.c").write_text("const char packer_bootstrap[] = " + json.dumps(checks) + ";")
         for source in [probe / "probe.c", ROOT / "runtime/main.c"]:
@@ -147,25 +160,25 @@ def compile_runtime(work, php, extensions, flags, opcode, target):
         subprocess.run([probe / "app"], check=True)
 
 
-def build(config, target, opcode):
-    php, extensions, flags = settings(config)
+def build(config, target, opcode, opcode_seed=None):
+    php, extensions, flags = settings(config, opcode, opcode_seed)
     if opcode:
-        if "#define PHP_VERSION_ID 80428" not in (php / "main/php_version.h").read_text().splitlines():
-            raise ValueError("opcode requires PHP 8.4.28; use make OPCODE=0 for a different PHP version")
         flags += ["--enable-opcache", "--disable-opcache-jit"]
     directory = cache_dir(target)
     directory.mkdir(exist_ok=True, parents=True)
     with (directory / "build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        key = fingerprint(php, extensions, flags, opcode)
+        key = fingerprint(php, extensions, flags, opcode, opcode_seed=opcode_seed)
         work = directory / ("runtime-" + key)
         stamp = work / ".complete"
         if not stamp.is_file() or stamp.read_text().strip() != RUNTIME_ABI:
             print(f"Building from {php}", flush=True)
+            if opcode_seed:
+                print(f"Opcode seed: {opcode_seed}", flush=True)
             # configure embeds absolute paths. Keep this directory at its final location.
             if work.exists():
                 shutil.rmtree(work)
-            compile_runtime(work, php, extensions, flags, opcode, target)
+            compile_runtime(work, php, extensions, flags, opcode, target, opcode_seed=opcode_seed)
             (work / ".complete").write_text(RUNTIME_ABI + "\n")
         marker = directory / "runtime.ready.new"
         marker.write_text(work.name + "\n")
@@ -178,26 +191,42 @@ if __name__ == "__main__":
     parser.add_argument("config", type=Path, nargs="?", default=ROOT / "runtime.json")
     parser.add_argument("--target", choices=TARGETS)
     parser.add_argument("--opcode", action=argparse.BooleanOptionalAction, default=True, help="build the matching PHP 8.4.28 opcode compiler (default)")
+    parser.add_argument("--random-opcode", action="store_true", help="permute Zend VM opcode numbers with a fresh random seed")
+    parser.add_argument("--opcode-seed", help="permute Zend VM opcode numbers deterministically with the given seed")
     parser.add_argument("--inside-builder", action="store_true", help=argparse.SUPPRESS)
     try:
         args = parser.parse_args()
         args.target = args.target or host_target()
+        if args.opcode_seed is not None:
+            if not args.opcode_seed or any(ch.isspace() for ch in args.opcode_seed):
+                raise ValueError("--opcode-seed must be a non-empty token without whitespace")
+            opcode_seed = args.opcode_seed
+        elif args.random_opcode:
+            opcode_seed = secrets.token_hex(16)
+        else:
+            opcode_seed = None
         config = args.config.resolve()
         if args.target == MAC_TARGET:
             check_native_host()
-            build(config, MAC_TARGET, args.opcode)
+            build(config, MAC_TARGET, args.opcode, opcode_seed=opcode_seed)
         elif args.inside_builder:
             flags = "-O2 -g0 -march=" + LINUX_TARGETS[args.target][0]
             os.environ.update(CFLAGS=flags, CXXFLAGS=flags)
             os.environ.setdefault("PKG_CONFIG", "pkg-config --static")
-            build(config, args.target, args.opcode)
+            build(config, args.target, args.opcode, opcode_seed=opcode_seed)
         else:
-            php, extensions, _ = settings(config)
+            php, extensions, _ = settings(config, args.opcode, opcode_seed)
             prepare_toolchain(args.target)
-            subprocess.run(container(args.target, ["python3", ROOT / "build-runtime", "--inside-builder",
-                                                    "--opcode" if args.opcode else "--no-opcode", "--target", args.target, config],
+            builder_args = ["python3", ROOT / "build-runtime", "--inside-builder",
+                            "--opcode" if args.opcode else "--no-opcode", "--target", args.target]
+            if opcode_seed:
+                builder_args.extend(["--opcode-seed", opcode_seed])
+            builder_args.append(config)
+            subprocess.run(container(args.target, builder_args,
                                      [config, php, *extensions.values()], writing=True), check=True)
         if not args.inside_builder:
+            if opcode_seed:
+                print(f"Opcode seed: {opcode_seed}")
             print(f"Built runtime for {args.target}")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         sys.exit(f"build-runtime: {exc}")
