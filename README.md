@@ -48,7 +48,7 @@ echo '<?php echo "Hello from PHP " . PHP_VERSION . PHP_EOL;' > dist/hello.php
 ./dist/hello
 ```
 
-`-o PATH` 在输出目录内创建临时文件，链接和校验成功后才原子替换目标，并设置执行权限。发布脚本可以直接重用同一个文件名，打包失败时旧版本仍可执行。输出目录需事先创建。
+`-o PATH` 在输出目录内创建临时文件，链接和校验成功后才原子替换目标，并设置执行权限。发布脚本可以直接重用同一个文件名，打包失败时旧版本仍可执行。输出目录需事先创建，路径无效时会在扫描项目之前报错。
 
 也支持 `./packer index.php > app && chmod +x app`。使用这种写法时，shell 会在打包开始前截断已有的 `app`。
 
@@ -82,10 +82,11 @@ echo '<?php echo "Hello from PHP " . PHP_VERSION . PHP_EOL;' > dist/hello.php
 
 - **运行时缓存**：本机缓存位于 `.build/<平台-架构>/`，Docker 缓存位于对应架构的 Docker 卷。每个目标默认使用最近一次成功 `make` 的构建。
 - **常用构建变量**：
-  - `JOBS=4 make`：指定并行编译数。
+  - `JOBS=4 make` 设置运行时构建的并行度。`JOBS=2 ./packer packer.json -o app` 单独设置这次打包时的 opcode 预编译并行度，两个命令各自读取环境变量。
   - `make init CONFIG=runtime.dev.json` / `make CONFIG=runtime.dev.json`：使用多份运行时配置。
   - `make OPCODE=0`：不构建 PHP 8.4.28 opcode 编译器（用于其他 PHP 版本或无需预编译保护的场景）。
-  - `PKG_CONFIG=...`：指定自定义 `pkg-config` 命令（Docker 构建时需在容器内可执行）。
+  - 本机构建和打包可用 `PKG_CONFIG` 指定本机的依赖查询命令。
+  - Docker 构建和打包默认在容器内执行 `pkg-config --static`。此前通过 `PKG_CONFIG` 自定义容器命令的脚本，请改用 `PACKER_DOCKER_PKG_CONFIG`，在 `make` 和后续 `./packer` 中使用相同的值。命令需在镜像内可执行；Mac 上的 Homebrew 路径仅供本机构建使用。
 
 ### 多套构建环境的目录约定
 
@@ -325,6 +326,7 @@ mkdir -p dist
 
 ### Opcode 预编译与 `--no-opcode`
 
+- 命中保护规则时需要宿主 PHP CLI 提供 OpenSSL 和可用的 `openssl_encrypt()`。默认 opcode 模式在启动目标编译器前检查该依赖；普通打包可直接使用已构建的运行时。
 - 清单包含非空 `protect` 规则时，`./packer` 默认使用目标运行时配套的 `opcode-php` 预编译受保护文件，经 AES-256-GCM 加密后嵌入二进制，运行期直接恢复到 OPcache 共享内存执行。
 - 加密器逐个处理文件，直接写入二进制密文；声明视图单独写入临时目录供打包使用。打包时的加密内存主要取决于最大的单个文件，文件索引随文件数增长。
 - 传入 `--no-opcode` 可回退为**源码加密模式**（仍支持 `PRIVATE` / `DECLARATIONS`），适用于非 PHP 8.4.28 运行时（配合 `make OPCODE=0`）。
@@ -348,11 +350,35 @@ make random-opcode TARGET=linux/amd64 OPCODE_SEED=release-a
 - 映射表的 SHA-256 摘要会写入 `zend_system_id`，加载器会在执行前拒绝使用不同映射编译的 OPcache 镜像。
 - `OPCODE_SEED` 计入缓存指纹，标准构建与不同 seed 的随机构建各自独立缓存。发行产物保留 opcode 名称表以维持 Zend 诊断工具可用，映射仍可从二进制读取。
 
+### 大项目的启动与打包性能
+
+打包器把目录列表和文件索引追加到只读资源段尾部。新进程启动时通过一次 `resource_read()` 和一次 JSON 解码建立索引。应用内容、声明视图仍使用各自的字节偏移，`PRIVATE` 文件仅在公开索引中记录长度。
+
+在 Apple M2（8 核、16 GiB）、macOS arm64、PHP 8.4.28 上，用相同入口和运行时分别生成两种索引布局的可执行文件。每种先预热一次，再交替启动 31 次新进程。下表是启动到退出的耗时中位数和进程峰值 RSS 中位数，系统文件缓存已预热。
+
+| 包内文件数 | 启动耗时，旧布局 → 新布局 | 峰值 RSS，旧布局 → 新布局 |
+| --- | --- | --- |
+| 1 | 11.9 → 11.7 ms | 11.4 → 11.4 MiB |
+| 5,000 | 17.4 → 13.5 ms | 19.1 → 13.6 MiB |
+
+保护文件按每批最多 128 个预编译。默认同时启动的编译器数量取 CPU 数、4 和批次数的最小值。单批直接串行执行。每批独立使用 OPcache 文件缓存，生成的镜像按清单的固定顺序对应源文件。在内存紧张的构建机上可以运行 `JOBS=1 ./packer packer.json -o app` 改为串行；`JOBS` 接受正整数，本机和 Docker 打包均生效。
+
+下表使用相同的 1,024 个受保护 PHP 类，每个类有 16 个方法，共 8 批。1 路为原串行实现，2、4 路为批次并发。每种设置轮换顺序运行 3 次，计时范围为预编译阶段（含队列、编译和镜像搬运）。每格依次列出耗时中位数和编译器进程 RSS 合计的采样峰值中位数。RSS 相加可能重复计算共享内存页。
+
+| 构建环境 | 1 路 | 2 路 | 4 路 |
+| --- | --- | --- | --- |
+| M2 本机，`darwin/arm64` | 6.90 s / 11.8 MiB | 3.53 s / 23.4 MiB | 1.98 s / 46.8 MiB |
+| M2 上的 Docker Desktop，`linux/amd64` 仿真 | 1.78 s / 15.9 MiB | 1.43 s / 31.8 MiB | 1.215 s / 63.7 MiB |
+
+本机运行时启用了 Swoole，容器使用基础 PHP 运行时，Docker 分配了 8 核。每行内使用同一运行时比较并发度。实际收益取决于文件数量、代码复杂度和构建机资源。
+
 ---
 
 ## 7. 运行测试
 
-准备好本机运行时并安装 `runtime/protection` 依赖后，可在工具根目录执行：
+在工具根目录执行 `make test-light` 可运行轻量回归。需要 Python 3.9+、make 和带 OpenSSL 的 PHP CLI（8.1+）。这组测试覆盖清单路径、输出校验、载荷格式、预编译批次和目标选择，可直接在全新检出上执行。GitHub Actions 在每次 push 和 pull request 时运行同一命令。
+
+完整集成测试会实际链接和运行应用。准备好本机运行时并安装 `runtime/protection` 依赖后，可在工具根目录执行：
 
 ```sh
 # 1. 统一运行路径、载荷、链接配置、发布加密与端到端测试

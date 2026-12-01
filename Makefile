@@ -2,7 +2,7 @@ CONFIG ?= runtime.json
 OPCODE ?= 1
 OPCODE_SEED ?=
 
-.PHONY: all runtime random-opcode init clean cleanAll
+.PHONY: test-light all runtime random-opcode init clean cleanAll
 all: runtime
 
 init:
@@ -19,3 +19,11 @@ clean:
 
 cleanAll:
 	@python3 -B runtime/clean.py --all
+
+test-light:
+	@PYTHONPATH=tests python3 -B -m unittest \
+	    test_clean test_link test_paths test_payload test_precompile test_targets \
+	    test_opcode_map.OpcodeMapTests.test_other_php_version_rejected_before_build \
+	    test_output.OutputTests.test_duplicate_keys_fail_at_cli \
+	    test_output.OutputTests.test_partial_write_keeps_existing_binary \
+	    test_output.OutputTests.test_missing_output_directory_fails_before_packaging

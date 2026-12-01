@@ -114,7 +114,7 @@ def container(target: str, args: Sequence[Union[str, Path]], mounts: Sequence[Pa
            "-e", "PACKER_DOCKER_CACHE=1", "-e", "PYTHONDONTWRITEBYTECODE=1", "-e", f"PACKER_TARGET={target}",
            "-v", f"{volume}:{CACHE}" + ("" if writing else ":ro")]
     # Commands refer to tools in the Linux image or mounted build sources.
-    cmd.extend(["-e", "PKG_CONFIG=" + (os.environ.get("PKG_CONFIG") or "pkg-config --static")])
+    cmd.extend(["-e", "PKG_CONFIG=" + (os.environ.get("PACKER_DOCKER_PKG_CONFIG") or "pkg-config --static")])
     for path in sorted({ROOT, *(p for p in mounts if not p.is_relative_to(ROOT))}):
         cmd.extend(["-v", f"{path}:{path}:ro"])
     if opcode_output is not None:
@@ -122,8 +122,8 @@ def container(target: str, args: Sequence[Union[str, Path]], mounts: Sequence[Pa
     if writing:
         image_id = subprocess.check_output(["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True)
         cmd.extend(["-e", "PACKER_IMAGE_ID=" + image_id.strip()])
-        if os.environ.get("JOBS"):
-            cmd.extend(["-e", "JOBS=" + os.environ["JOBS"]])
+    if (writing or opcode_output is not None) and os.environ.get("JOBS"):
+        cmd.extend(["-e", "JOBS=" + os.environ["JOBS"]])
     return [*cmd, image, *args]
 
 

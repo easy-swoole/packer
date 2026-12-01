@@ -75,3 +75,15 @@ class OutputTests(unittest.TestCase):
                     self.assertIn(f"duplicate JSON key {key!r}".encode(), result.stderr)
                     self.assertIn(str(config).encode(), result.stderr)
                     self.assertEqual(app.read_bytes(), b"previous")
+
+    def test_missing_output_directory_fails_before_packaging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp)
+            config = project / "packer.json"
+            config.write_text("invalid manifest")
+            directory = project / "missing"
+            result = subprocess.run([ROOT / "packer", config, "-o", directory / "app"], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"output directory", result.stderr)
+            self.assertIn(str(directory).encode(), result.stderr)
+            self.assertFalse(directory.exists())

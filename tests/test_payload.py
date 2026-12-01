@@ -1,15 +1,20 @@
 """Compatibility checks for the packer/linker wire format."""
 import io
 import json
+import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
-from payload import read_section, write_section
+from manifest import Manifest
+from payload import read_section, seal_files, write_payload, write_resources, write_section
 
 
 class PayloadTests(unittest.TestCase):
@@ -65,3 +70,60 @@ class PayloadTests(unittest.TestCase):
             size = (work / "ciphertext").stat().st_size
             self.assertEqual(size, len(files) * (28 + source.stat().st_size))
             self.assertEqual(sum(r["size"] for r in records), size)
+
+    def test_missing_host_openssl_is_reported_before_opcode_compilation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            # Exercise the real host preflight with an unavailable OpenSSL function.
+            php = shutil.which("php")
+            self.assertIsNotNone(php)
+            wrapper = work / "php"
+            log = work / "php-error"
+            wrapper.write_text('#!/bin/sh\nexec "$TEST_PHP" -d disable_functions=openssl_encrypt "$@" 2>"$TEST_LOG"\n')
+            wrapper.chmod(0o755)
+            manifest = Manifest("a.php", {"a.php": work / "a.php"}, {""}, {}, {"a.php": "PRIVATE"})
+            env = {"TEST_PHP": php, "TEST_LOG": str(log), "PATH": str(work) + os.pathsep + os.environ["PATH"]}
+            with patch.dict(os.environ, env), \
+                    patch("payload.compile_files") as compile_files:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    seal_files(manifest, "darwin/arm64", work, work)
+                compile_files.assert_not_called()
+                self.assertIn(b"host PHP CLI with OpenSSL", log.read_bytes())
+
+    def test_plain_payload_requires_no_host_php(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            entry = work / "entry.php"
+            entry.write_bytes(b"<?php echo 1;")
+            manifest = Manifest("entry.php", {"entry.php": entry}, {""}, {}, {})
+            with patch("payload.shutil.which", side_effect=AssertionError("unexpected tool lookup")):
+                self.assertIsNone(write_payload(io.BytesIO(), manifest, None, work))
+
+    def test_resource_index_follows_public_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "source"
+            source.write_bytes(b"actual source")
+            view = work / "view"
+            view.write_bytes(b"declaration")
+            empty = work / "empty"
+            empty.touch()
+            inputs = {"42": source, "api/订单.php": source, "empty": empty, "private.php": source}
+            manifest = Manifest("42", inputs, {"", "api", "unused"}, {}, {})
+            stream = io.BytesIO()
+            write_resources(stream, manifest, {"api/订单.php": view, "private.php": 13})
+            stream.seek(0)
+            read_section(stream, work / "bootstrap")
+            read_section(stream, work / "resources")
+            code = (work / "bootstrap").read_bytes()
+            location = re.search(rb"json_decode\(resource_read\(([0-9]+), ([0-9]+)\)", code)
+            self.assertIsNotNone(location)
+            offset, length = map(int, location.groups())
+            raw = (work / "resources").read_bytes()
+            self.assertEqual(raw[:offset], b"actual sourcedeclaration")
+            self.assertEqual(len(raw), offset + length)
+            listing, files = json.loads(raw[offset:])
+            self.assertEqual(listing["unused"], [".", ".."])
+            self.assertEqual(listing["api"], [".", "..", "订单.php"])
+            self.assertEqual(files, {"42": [0, 13], "api/订单.php": [13, 11],
+                                     "empty": [24, 0], "private.php": 13})

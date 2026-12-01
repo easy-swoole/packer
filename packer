@@ -44,6 +44,8 @@ def pack(source, target, opcode=None, output=None):
         info = os.fstat(sys.stdout.fileno())
     else:
         output = output.parent.resolve() / output.name
+        if not output.parent.is_dir():
+            raise ValueError(f"output directory does not exist or is not a directory: {output.parent}")
         try:
             info = output.lstat()
         except FileNotFoundError:
@@ -66,6 +68,7 @@ def pack(source, target, opcode=None, output=None):
         raise ValueError("--opcode requires a manifest with protected PHP files")
     linker = ROOT / "runtime/link-payload"
     with ExitStack() as stack:
+        binary = stack.enter_context(executable_output(output, mode))
         if needs_container(target):
             cmd = container(target, ["python3", linker])
         else:
@@ -80,9 +83,8 @@ def pack(source, target, opcode=None, output=None):
         if runtime:
             cmd.append(runtime)  # Link the exact build selected by the target compiler.
         payload.seek(0)
-        with executable_output(output, mode) as binary:
-            subprocess.run(cmd, stdin=payload, stdout=binary, check=True,
-                           env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
+        subprocess.run(cmd, stdin=payload, stdout=binary, check=True,
+                       env={**os.environ, "PACKER_TARGET": target, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
 if __name__ == "__main__":

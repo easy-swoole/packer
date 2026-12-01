@@ -68,6 +68,12 @@ function renderDeclarations(string $source): string
 }
 
 try {
+    if (!extension_loaded('openssl') || !function_exists('openssl_encrypt')) {
+        throw new RuntimeException('protected packaging requires the host PHP CLI with OpenSSL and openssl_encrypt enabled');
+    }
+    if ($argc === 2 && $argv[1] === '--check') {
+        exit(0);
+    }
     $request = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
     $key = random_bytes(32);
     $records = [];

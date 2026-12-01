@@ -34,3 +34,19 @@ class TargetTests(unittest.TestCase):
         self.assertTrue(any(arg.endswith(":/packer-cache") for arg in command))
         with patch.dict(os.environ, {"PACKER_DOCKER_CACHE": "1"}):
             self.assertEqual(targets.cache_dir("linux/amd64"), Path("/packer-cache"))
+
+    def test_container_pkg_config_is_independent_of_host(self):
+        with patch.dict(os.environ, {"PKG_CONFIG": "/opt/homebrew/bin/pkg-config",
+                                     "PACKER_DOCKER_PKG_CONFIG": ""}), \
+                patch("subprocess.check_output", return_value="test-image"):
+            command = targets.container("linux/arm64", ["true"], writing=True)
+            self.assertIn("PKG_CONFIG=pkg-config --static", command)
+            with patch.dict(os.environ, {"PACKER_DOCKER_PKG_CONFIG": "custom-pkg --static"}):
+                command = targets.container("linux/arm64", ["true"], writing=True)
+                self.assertIn("PKG_CONFIG=custom-pkg --static", command)
+                volume = targets.volume_name("linux/arm64")
+                with patch("subprocess.check_output", side_effect=["image-id", volume]), \
+                        patch.dict(os.environ, {"JOBS": "2"}):
+                    command = targets.container("linux/arm64", ["true"], opcode_output=Path("/test-output"))
+                self.assertIn("PKG_CONFIG=custom-pkg --static", command)
+                self.assertIn("JOBS=2", command)
